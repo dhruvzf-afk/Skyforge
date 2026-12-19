@@ -1,0 +1,7 @@
+build/
+.gradle/
+app/build/
+app/.cxx/
+app/jni/SDL/
+app/src/main/java/org/
+local.properties

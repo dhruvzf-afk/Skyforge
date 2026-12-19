@@ -1,0 +1,56 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Fetch SDL2 sources
+        run: tools/fetch_sdl.sh
+
+      - name: Build (release, -O3, arm64-v8a)
+        run: gradle --no-daemon assembleRelease
+
+      - name: Align and sign
+        run: |
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          mkdir -p dist
+          "$BT/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk dist/aligned.apk
+          "$BT/apksigner" sign --ks tools/skyforge-debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias skyforge --out dist/Skyforge-F15.apk dist/aligned.apk
+          "$BT/apksigner" verify dist/Skyforge-F15.apk
+          rm dist/aligned.apk
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Skyforge-F15-apk
+          path: dist/Skyforge-F15.apk
+
+      - name: Publish rolling release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest dist/Skyforge-F15.apk --prerelease --title "Skyforge F-15 (latest build)" \
+            --notes "Automatic build of commit ${GITHUB_SHA::7}. Install the APK on your phone (allow installs from unknown sources)."
