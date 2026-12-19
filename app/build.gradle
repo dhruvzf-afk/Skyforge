@@ -4,7 +4,7 @@ android {
     namespace 'com.skyforge.game'
     compileSdk 34
     def ndkEnv = System.getenv('ANDROID_NDK_LATEST_HOME') ?: System.getenv('ANDROID_NDK_HOME')
-    if (ndkEnv) ndkPath ndkEnv
+    if (ndkEnv) { ndkPath ndkEnv; ndkVersion new File(ndkEnv).name }
     defaultConfig {
         applicationId 'com.skyforge.game'
         minSdk 24
