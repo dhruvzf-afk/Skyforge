@@ -125,13 +125,14 @@ static double fbm(double x, double y, int oct) {
     }
     return s / n;
 }
-static const double RWY_X0 = -150, RWY_X1 = 1450;   // flat airfield zone
+static const double RWY_LEN = 3500.0, RWY_HW = 30.0;    // runway length and half width (m)
+static const double RWY_X0 = -300, RWY_X1 = 3800;       // flat airfield zone
 static const double BASE_Y = 12.0;                    // land baseline; lakes sink below 0 = water level
 // raw terrain: lakes are below 0 (rendered as water).  Physics uses terrainH (>= 0).
 static double terrainBase(double x, double z) {
     double dx = fmax(fmax(RWY_X0 - x, x - RWY_X1), 0.0), dz = fabs(z);
-    double d = sqrt(dx * dx + dz * dz);
-    double flat = sstep(150, 900, d);
+    double d = sqrt(dx * dx * 0.05 + dz * dz);                  // flat zone stretched along the runway axis: a clear approach path
+    double flat = sstep(250, 1800, d);
     if (flat <= 0) return BASE_Y;
     double n = fbm(x * 0.00045 + 3.7, z * 0.00045 + 8.1, 4);
     double m = fmax(0.0, n - 0.47) * 2.2;
@@ -161,9 +162,9 @@ static void findTowns() {
     struct Cand { double x, z, d, h; };
     std::vector<Cand> cs;
     g_nTowns = 0;
-    for (double d = 2400; d <= 9500; d += 400)
+    for (double d = 3200; d <= 10500; d += 400)
         for (int a = 0; a < 36; a++) {
-            double th = 2 * PI * a / 36 + d * 0.0013, x = 700 + d * cos(th), z = d * sin(th);
+            double th = 2 * PI * a / 36 + d * 0.0013, x = 1800 + d * cos(th), z = d * sin(th);
             double mn = 1e9, mx = -1e9, sum = 0;
             for (int k = 0; k < 13; k++) {
                 double rr = k == 0 ? 0 : (k < 7 ? 130 : 280), ph = k * 1.0472;
@@ -179,24 +180,130 @@ static void findTowns() {
     }
 }
 
-// ============================ F-15 PHYSICS ===========================
-// 6-DOF rigid body, RK4 @ 240 Hz.  Twin F100-class engines with afterburner,
-// Mach-dependent lift/drag, real stall, fuel burn, gear/flaps/speed-brake,
-// spring/damper landing gear with tyre friction and brakes.
-static const double S_REF = 56.5, B_SPAN = 13.05, C_MEAN = 5.37;
-static const double IXX = 36000, IYY = 200000, IZZ = 190000;      // roll, yaw, pitch
-static const double MASS_EMPTY = 13200, FUEL_MAX = 6100;
-
-struct Ctl { double elev = 0, ail = 0, rud = 0, thr = 0, ab = 0, brake = 0, flap = 0, spbrk = 0, gear = 1; };
+// ============================ AIRCRAFT TYPES + FLIGHT MODEL ===========================
+// 6-DOF rigid body, RK4 @ 240 Hz.  Every aircraft is described by one AcType record (mass, inertia, aero, engines, gear,
+// control-law limits); the same flight model flies the F-15 and the airliners.
+// body axes: x forward, y up, z right.  w.x = roll(+right wing down), w.y = yaw(+nose left), w.z = pitch(+nose up)
+struct Ctl { double elev = 0, ail = 0, rud = 0, thr = 0, ab = 0, brake = 0, flap = 0, spbrk = 0, gear = 1, rev = 0; };
 struct St { V3 p, v; Q q; V3 w; };      // pos(world) vel(world) att(body->world) rates(body)
 struct Dv { V3 dp, dv; Q dq; V3 dw; };
 
-// body axes: x forward, y up, z right.  w.x = roll(+right wing down), w.y = yaw(+nose left), w.z = pitch(+nose up)
-static const int NGEAR = 3, NSKID = 14;
-static const V3 GEAR[NGEAR] = {{4.10, -2.05, 0}, {-1.30, -2.05, -1.40}, {-1.30, -2.05, 1.40}};
-static const V3 SKID[NSKID] = {{9.2, -0.15, 0}, {2.0, -1.0, -1.45}, {2.0, -1.0, 1.45}, {-9.9, -0.5, -0.9}, {-9.9, -0.5, 0.9},
-                               {-4.8, 0.15, -6.5}, {-4.8, 0.15, 6.5}, {-7.0, -0.1, -4.3}, {-7.0, -0.1, 4.3},
-                               {-6.6, 3.55, -2.3}, {-6.6, 3.55, 2.3}, {0.5, -1.0, 0}, {-5.0, -0.9, 0}, {3.5, 1.6, 0}};
+static const int MAXG = 5, MAXSK = 18;
+struct AcType {
+    const char* name; const char* tag; bool fighter; int nEng;
+    double mass0, fuelMax, fuel0;                               // empty mass (incl. payload), tank capacity, start fuel (kg)
+    double S, b, c, Ixx, Iyy, Izz;                              // wing area, span, mean chord, inertias (roll, yaw, pitch)
+    double T0, Tab, thrIdle, tsfc, ffIdle;                      // static thrust per engine (N), afterburner thrust (N), idle fraction, fuel per newton-second, idle fuel flow
+    double spoolUp, spoolDn, revFrac;                           // engine time constants (s), reverse thrust fraction
+    double CL0, CLa, aStall, CLflap, CD0, CDflap, CDgear, CDsb, kInd, CYb, mcrit;
+    double cm0, cmA, cmQ, elevEff, clB, clP, clR, ailEff, cnB, cnR, rudEff, washV;
+    int nGear; V3 gear[MAXG]; double share[MAXG]; double gStatic, gStroke, muRoll, muBrake, steerMax;
+    int nSkid; V3 skid[MAXSK];
+    double qMax, pMax, nzMax, nzMin, aLim, Kq, Kp, bankLvl, bankMax, vCtl, vG, expo, cmdTc;
+    double vRot, vApp, vCruise; int flapSteps; bool hasAB;
+    double chaseD, chaseH, wingY;                               // chase camera distance / height, wing height over wheel contact (ground effect)
+    double gK[MAXG], gC[MAXG], gCr[MAXG];                       // derived: oleo spring and damping per leg
+};
+static AcType TYPES[4];
+static const AcType* AT = &TYPES[0];
+static int g_type = 0;
+
+static void deriveGear(AcType& t) {
+    const double g = 9.81;
+    // load share from geometry: the CG is the origin, so the nose leg carries xm/(xn - xm) of the weight
+    double xm = 0; int nm = 0;
+    for (int i = 1; i < t.nGear; i++) { xm += t.gear[i].x; nm++; }
+    xm /= nm;
+    double ns = clampd(-xm / (t.gear[0].x - xm), 0.03, 0.4);
+    t.share[0] = ns;
+    for (int i = 1; i < t.nGear; i++) t.share[i] = (1.0 - ns) / nm;
+    for (int i = 0; i < t.nGear; i++) {
+        double load = (t.mass0 + t.fuel0) * g * t.share[i];
+        double m = load / g;
+        t.gK[i] = load / t.gStatic;
+        t.gC[i] = 2.0 * 0.45 * sqrt(t.gK[i] * m);
+        t.gCr[i] = 2.0 * 0.85 * sqrt(t.gK[i] * m);
+    }
+}
+static void initTypes() {
+    AcType& f = TYPES[0];
+    f.name = "F-15 EAGLE"; f.tag = "F15"; f.fighter = true; f.nEng = 2;
+    f.mass0 = 13200; f.fuelMax = 6100; f.fuel0 = 5200;
+    f.S = 56.5; f.b = 13.05; f.c = 5.37; f.Ixx = 36000; f.Iyy = 200000; f.Izz = 190000;
+    f.T0 = 65200; f.Tab = 81000; f.thrIdle = 0.05; f.tsfc = 0; f.ffIdle = 0.15;
+    f.spoolUp = 0.6; f.spoolDn = 0.5; f.revFrac = 0;
+    f.CL0 = 0.04; f.CLa = 3.5; f.aStall = 0.50; f.CLflap = 0.28; f.CD0 = 0.0215; f.CDflap = 0.014; f.CDgear = 0.016; f.CDsb = 0.042;
+    f.kInd = 0.13; f.CYb = 1.0; f.mcrit = 0.9;
+    f.cm0 = 0.02; f.cmA = -0.55; f.cmQ = -9.0; f.elevEff = 0.62; f.clB = -0.06; f.clP = -0.40; f.clR = -0.03; f.ailEff = 0.105;
+    f.cnB = -0.10; f.cnR = -0.30; f.rudEff = 0.075; f.washV = 40.0;
+    f.nGear = 3; f.gear[0] = {4.10, -2.05, 0}; f.gear[1] = {-1.30, -2.05, -1.40}; f.gear[2] = {-1.30, -2.05, 1.40};
+    f.share[0] = 0.10; f.share[1] = 0.45; f.share[2] = 0.45;
+    f.gStatic = 0.22; f.gStroke = 0.55; f.muRoll = 0.02; f.muBrake = 0.5; f.steerMax = 0.5;
+    static const V3 SK[14] = {{9.2, -0.15, 0}, {2.0, -1.0, -1.45}, {2.0, -1.0, 1.45}, {-9.9, -0.5, -0.9}, {-9.9, -0.5, 0.9},
+                              {-4.8, 0.15, -6.5}, {-4.8, 0.15, 6.5}, {-7.0, -0.1, -4.3}, {-7.0, -0.1, 4.3},
+                              {-6.6, 3.55, -2.3}, {-6.6, 3.55, 2.3}, {0.5, -1.0, 0}, {-5.0, -0.9, 0}, {3.5, 1.6, 0}};
+    f.nSkid = 14; for (int i = 0; i < 14; i++) f.skid[i] = SK[i];
+    f.qMax = 0.60; f.pMax = 3.4; f.nzMax = 9.0; f.nzMin = -3.0; f.aLim = 0.46; f.Kq = 7.0; f.Kp = 9.0; f.bankLvl = 0.52; f.bankMax = 9; f.vCtl = 45; f.vG = 75;
+    f.expo = 0.60; f.cmdTc = 0.06; f.vRot = 82; f.vApp = 75; f.vCruise = 250; f.flapSteps = 1; f.hasAB = true;
+    f.chaseD = 24; f.chaseH = 6; f.wingY = 1.5;
+
+    // ---------------- Airbus A320 (CFM56-5B, loaded about 62 t) ----------------
+    AcType& a = TYPES[1];
+    a.name = "AIRBUS A320"; a.tag = "A320"; a.fighter = false; a.nEng = 2;
+    a.mass0 = 53600; a.fuelMax = 19000; a.fuel0 = 9000;
+    a.S = 122.6; a.b = 35.8; a.c = 4.29; a.Ixx = 5.0e6; a.Iyy = 1.3e7; a.Izz = 1.0e7;
+    a.T0 = 117000; a.Tab = 0; a.thrIdle = 0.07; a.tsfc = 1.15e-5; a.ffIdle = 0.12;
+    a.spoolUp = 2.4; a.spoolDn = 1.8; a.revFrac = 0.35;
+    a.CL0 = 0.12; a.CLa = 5.0; a.aStall = 0.27; a.CLflap = 0.95; a.CD0 = 0.0225; a.CDflap = 0.075; a.CDgear = 0.022; a.CDsb = 0.060;
+    a.kInd = 0.040; a.CYb = 0.95; a.mcrit = 0.78;
+    a.cm0 = 0.035; a.cmA = -0.9; a.cmQ = -22.0; a.elevEff = 1.0; a.clB = -0.10; a.clP = -0.50; a.clR = 0.02; a.ailEff = 0.10;
+    a.cnB = -0.12; a.cnR = -0.35; a.rudEff = 0.085; a.washV = 0;
+    a.nGear = 3; a.gear[0] = {11.8, -3.65, 0}; a.gear[1] = {-1.1, -3.65, -3.8}; a.gear[2] = {-1.1, -3.65, 3.8};
+    a.share[0] = 0.08; a.share[1] = 0.46; a.share[2] = 0.46;
+    a.gStatic = 0.30; a.gStroke = 0.80; a.muRoll = 0.016; a.muBrake = 0.45; a.steerMax = 0.38;
+    static const V3 SA[12] = {{14.2, -0.9, 0}, {2.5, -2.3, -1.2}, {2.5, -2.3, 1.2}, {-12.0, -2.2, 0}, {-19.5, -0.45, 0}, {-23.0, 0.4, 0},
+                              {2.0, -3.1, -5.75}, {2.0, -3.1, 5.75}, {-3.0, 0.9, -17.9}, {-3.0, 0.9, 17.9}, {0.5, 2.2, -8}, {0.5, 2.2, 8}};
+    a.nSkid = 12; for (int i = 0; i < 12; i++) a.skid[i] = SA[i];
+    a.qMax = 0.10; a.pMax = 0.26; a.nzMax = 2.5; a.nzMin = -1.0; a.aLim = 0.24; a.Kq = 2.6; a.Kp = 3.2; a.bankLvl = 0.58; a.bankMax = 1.17; a.vCtl = 55; a.vG = 85;
+    a.expo = 0.40; a.cmdTc = 0.25; a.vRot = 72; a.vApp = 70; a.vCruise = 230; a.flapSteps = 3; a.hasAB = false;
+    a.chaseD = 70; a.chaseH = 14; a.wingY = 2.0;
+
+    // ---------------- Boeing 737-800 (CFM56-7B, loaded about 62 t) ----------------
+    AcType& e = TYPES[2];
+    e = a; e.name = "BOEING 737-800"; e.tag = "B738";
+    e.mass0 = 53400; e.fuelMax = 20800; e.fuel0 = 9000;
+    e.S = 124.6; e.b = 35.8; e.c = 3.96; e.Ixx = 5.1e6; e.Iyy = 1.35e7; e.Izz = 1.05e7;
+    e.T0 = 121000; e.CLa = 4.9; e.aStall = 0.28; e.CLflap = 1.0; e.CD0 = 0.0235; e.kInd = 0.042; e.mcrit = 0.79;
+    e.gear[0] = {11.2, -3.5, 0}; e.gear[1] = {-1.0, -3.5, -3.5}; e.gear[2] = {-1.0, -3.5, 3.5};
+    e.elevEff = 1.0; e.cmA = -0.85;
+    e.qMax = 0.11; e.pMax = 0.30; e.vRot = 74; e.vApp = 72; e.vCruise = 232; e.chaseD = 68;
+    e.nSkid = 12; { static const V3 SB[12] = {{13.8, -0.8, 0}, {2.4, -2.2, -1.2}, {2.4, -2.2, 1.2}, {-12.0, -2.1, 0}, {-19.8, -0.3, 0}, {-22.6, 0.4, 0},
+                    {2.0, -2.9, -5.7}, {2.0, -2.9, 5.7}, {-2.8, 0.9, -17.9}, {-2.8, 0.9, 17.9}, {0.5, 2.2, -8}, {0.5, 2.2, 8}};
+                    for (int i = 0; i < 12; i++) e.skid[i] = SB[i]; }
+
+    // ---------------- Boeing 747-400 (PW4056, loaded about 330 t) ----------------
+    AcType& j = TYPES[3];
+    j.name = "BOEING 747-400"; j.tag = "B744"; j.fighter = false; j.nEng = 4;
+    j.mass0 = 230000; j.fuelMax = 175000; j.fuel0 = 100000;
+    j.S = 511; j.b = 64.4; j.c = 8.3; j.Ixx = 8.0e7; j.Iyy = 2.4e8; j.Izz = 1.8e8;
+    j.T0 = 252000; j.Tab = 0; j.thrIdle = 0.06; j.tsfc = 1.05e-5; j.ffIdle = 0.20;
+    j.spoolUp = 3.4; j.spoolDn = 2.4; j.revFrac = 0.30;
+    j.CL0 = 0.15; j.CLa = 4.6; j.aStall = 0.26; j.CLflap = 1.25; j.CD0 = 0.0210; j.CDflap = 0.070; j.CDgear = 0.021; j.CDsb = 0.055;
+    j.kInd = 0.047; j.CYb = 0.95; j.mcrit = 0.85;
+    j.cm0 = 0.04; j.cmA = -0.95; j.cmQ = -26.0; j.elevEff = 1.0; j.clB = -0.11; j.clP = -0.50; j.clR = 0.02; j.ailEff = 0.095;
+    j.cnB = -0.13; j.cnR = -0.38; j.rudEff = 0.085; j.washV = 0;
+    j.nGear = 5; j.gear[0] = {25.5, -5.2, 0}; j.gear[1] = {-1.2, -5.2, -5.6}; j.gear[2] = {-1.2, -5.2, 5.6};
+    j.gear[3] = {-2.4, -5.2, -2.3}; j.gear[4] = {-2.4, -5.2, 2.3};
+    j.share[0] = 0.06; j.share[1] = 0.235; j.share[2] = 0.235; j.share[3] = 0.235; j.share[4] = 0.235;
+    j.gStatic = 0.38; j.gStroke = 0.95; j.muRoll = 0.017; j.muBrake = 0.42; j.steerMax = 0.32;
+    static const V3 SJ[14] = {{30.2, -1.5, 0}, {20.0, -2.0, 0}, {-8.0, -3.0, 0}, {-26.0, -0.6, 0}, {-34.0, 0.2, 0}, {-36.0, 1.0, 0},
+                              {2.0, -4.85, -12.6}, {2.0, -4.85, 12.6}, {-3.0, -3.8, -25.4}, {-3.0, -3.8, 25.4}, {-8.0, 2.5, -31.8}, {-8.0, 2.5, 31.8}, {-3, 3.5, -12}, {-3, 3.5, 12}};
+    j.nSkid = 14; for (int i = 0; i < 14; i++) j.skid[i] = SJ[i];
+    j.qMax = 0.075; j.pMax = 0.20; j.nzMax = 2.5; j.nzMin = -1.0; j.aLim = 0.22; j.Kq = 2.0; j.Kp = 2.4; j.bankLvl = 0.58; j.bankMax = 1.17; j.vCtl = 65; j.vG = 90;
+    j.expo = 0.45; j.cmdTc = 0.35; j.vRot = 84; j.vApp = 78; j.vCruise = 250; j.flapSteps = 3; j.hasAB = false;
+    j.chaseD = 120; j.chaseH = 22; j.wingY = 3.0;
+    for (int i = 0; i < 4; i++) deriveGear(TYPES[i]);
+}
 
 static St ac;
 static Ctl ctl;
@@ -204,89 +311,139 @@ static bool crashed = false, paused = false;
 static V3 SUN;
 static double g_fuel = 5200.0, g_gearPos = 1.0;
 static double g_nz = 1.0, g_mach = 0, g_alphaDeg = 0, g_rpm = 0.3, g_abFx = 0;
+static bool g_onGround = false;
+static double g_touchSink = 0;      // vertical speed at the last touchdown (m/s), for the HUD message
 
-static inline double soundSpeed(double alt) { return alt < 11000 ? 340.3 - 0.00396 * alt : 295.0; }
+// International Standard Atmosphere
+static inline double isaT(double h) { return h < 11000 ? 288.15 - 0.0065 * h : 216.65; }
+static inline double isaRho(double h) {
+    if (h < 11000) return 1.225 * pow(isaT(h) / 288.15, 4.2559);
+    return 0.3639 * exp(-(h - 11000) / 6341.6);
+}
+static inline double soundSpeed(double alt) { return 20.05 * sqrt(isaT(alt)); }
+
+static double massNow() { return AT->mass0 + g_fuel; }
 
 static void forces(const St& s, const Ctl& c, V3& F, V3& M) {
+    const AcType& T = *AT;
     Q qi = qconj(s.q);
     V3 vb = qrot(qi, s.v);
     double V = len(vb), Vm = fmax(V, 0.5);
     double alpha = atan2(-vb.y, vb.x);
     double beta = asin(clampd(vb.z / Vm, -1, 1));
-    double alt = fmax(s.p.y, 0.0);
-    double rho = 1.225 * exp(-alt / 8500.0);
+    double alt = fmax(s.p.y - BASE_Y, 0.0);
+    double rho = isaRho(alt);
     double M_ = V / soundSpeed(alt);
     double qd = 0.5 * rho * V * V;
-    double qs = qd * S_REF;
+    double qs = qd * T.S;
+    double gnd = terrainH(s.p.x, s.p.z);
+    double hAgl = s.p.y - gnd;
+    const bool nearGnd = hAgl < 70.0 + T.b;                       // skip all contact sampling when clearly airborne
+    // ---- ground effect: induced drag falls and lift rises within about one span of the ground
+    double hw = fmax(hAgl + T.gear[1].y + T.wingY, 0.3);          // wing height above the ground
+    double hb = 16.0 * hw / T.b;
+    double ge = 1.0 / (1.0 + hb * hb);                           // 0 high up .. ~1 on the ground
     // ---- lift / drag
-    double mf = 1.0 + 0.10 * sstep(0.8, 1.0, M_) - 0.42 * sstep(1.0, 2.3, M_);
-    double CLa = 3.5 * mf;
-    double asx = 0.50 + 0.07 * c.flap;
+    double CLa, CD0, kI, asx;
+    if (T.fighter) {
+        double mf = 1.0 + 0.10 * sstep(0.8, 1.0, M_) - 0.42 * sstep(1.0, 2.3, M_);
+        CLa = T.CLa * mf;
+        CD0 = T.CD0 + 0.011 * sstep(0.9, 1.1, M_) - 0.004 * sstep(1.4, 2.4, M_) + T.CDgear * c.gear + T.CDflap * c.flap + T.CDsb * c.spbrk;
+        kI = T.kInd + 0.10 * sstep(1.0, 1.8, M_);
+        asx = T.aStall + 0.07 * c.flap;
+    } else {
+        double mm = fmin(M_, 0.86);
+        CLa = T.CLa / sqrt(fmax(1.0 - mm * mm, 0.25));          // Prandtl-Glauert
+        double dm = fmax(M_ - T.mcrit, 0.0);
+        CD0 = T.CD0 + T.CDgear * c.gear + T.CDflap * c.flap + T.CDsb * c.spbrk + 22.0 * dm * dm * dm + 3.0 * dm * dm;
+        kI = T.kInd;
+        asx = T.aStall - 0.03 * c.flap;
+    }
     double sig = 1.0 / (1.0 + exp(-(fabs(alpha) - asx) * 22.0));
-    double CLlin = 0.04 + 0.28 * c.flap + CLa * clampd(alpha, -0.55, 0.55);
-    double CL = (1 - sig) * CLlin + sig * 0.95 * sin(2 * alpha);
-    double CD0 = 0.0215 + 0.011 * sstep(0.9, 1.1, M_) - 0.004 * sstep(1.4, 2.4, M_)
-                 + 0.016 * c.gear + 0.014 * c.flap + 0.042 * c.spbrk;
-    double kI = 0.13 + 0.10 * sstep(1.0, 1.8, M_);
-    double CD = CD0 + kI * CL * CL + sig * 1.1 * sin(alpha) * sin(alpha);
+    double CLlin = T.CL0 + T.CLflap * c.flap + CLa * clampd(alpha, -0.55, 0.55);
+    CLlin *= 1.0 + 0.10 * ge;
+    double CLps = 0.95 * sin(2 * alpha);
+    double CL = (1 - sig) * CLlin + sig * CLps;
+    if (!T.fighter) CL *= 1.0 - 0.30 * c.spbrk;                  // spoilers dump lift
+    double CD = CD0 + kI * (1.0 - 0.55 * ge) * CL * CL + sig * 1.1 * sin(alpha) * sin(alpha);
     double sa = sin(alpha), ca = cos(alpha);
-    V3 Fb{qs * CL * sa, qs * CL * ca, -qs * 1.0 * beta};
+    V3 Fb{qs * CL * sa, qs * CL * ca, -qs * T.CYb * beta};
     Fb = Fb - (vb * (1.0 / Vm)) * (qs * CD);
-    // ---- engines (2x), mil + afterburner, altitude lapse + ram recovery
-    double rhoF = pow(rho / 1.225, 0.78);
-    double ram = clampd(1.0 + 0.5 * M_ - 0.12 * M_ * M_, 0.6, 1.6);
+    // ---- engines: lapse with density and Mach, spool-up handled by ctl.thr
+    double thrMax;
+    double rr = rho / 1.225;
     double fuelOK = g_fuel > 0 ? 1.0 : 0.0;
-    double T = (c.thr * 130400.0 + c.ab * 81000.0) * rhoF * ram * fuelOK;
-    Fb.x += T;
+    double Teng;
+    if (T.fighter) {
+        double rhoF = pow(rr, 0.78);
+        double ram = clampd(1.0 + 0.5 * M_ - 0.12 * M_ * M_, 0.6, 1.6);
+        thrMax = (c.thr * T.T0 * T.nEng + c.ab * T.Tab) * rhoF * ram;
+    } else {
+        double lapse = pow(rr, 0.72) * clampd(1.0 - 0.55 * M_ + 0.08 * M_ * M_, 0.25, 1.0);
+        double lvl = T.thrIdle + (1.0 - T.thrIdle) * c.thr;
+        thrMax = lvl * T.T0 * T.nEng * lapse;
+    }
+    Teng = thrMax * fuelOK;
+    if (c.rev > 0.5 && g_onGround && !T.fighter) Teng = -T.revFrac * T.T0 * T.nEng * (0.15 + 0.85 * c.thr) * fuelOK * clampd(V / 25.0, 0.0, 1.0);
+    Fb.x += Teng;
+    // ---- landing gear first (needs the world-space velocity), summed into F/M below
     F = qrot(s.q, Fb);
-    F.y -= (MASS_EMPTY + g_fuel) * 9.81;
+    F.y -= (T.mass0 + g_fuel) * 9.81;
 
     // ---- moments
     double Vd = fmax(V, 12.0);
     double pr = s.w.x, yr = s.w.y, qr = s.w.z;
-    double Cm = 0.02 - 0.55 * sin(clampd(alpha, -1.0, 1.0)) - 9.0 * qr * C_MEAN / (2 * Vd);
-    double Cl = -0.06 * beta - 0.40 * pr * B_SPAN / (2 * Vd) - 0.03 * yr * B_SPAN / (2 * Vd);
-    double Cn = -0.10 * beta - 0.30 * yr * B_SPAN / (2 * Vd);
-    double ctlQ = 0.5 * rho * (V * V + 40.0 * 40.0 * c.thr) * S_REF;       // a little prop-wash-like authority at low speed
+    double Cm = T.cm0 + T.cmA * sin(clampd(alpha, -1.0, 1.0)) + T.cmQ * qr * T.c / (2 * Vd);
+    double Cl = T.clB * beta + T.clP * pr * T.b / (2 * Vd) + T.clR * yr * T.b / (2 * Vd);
+    double Cn = T.cnB * beta + T.cnR * yr * T.b / (2 * Vd);
+    double ctlQ = 0.5 * rho * (V * V + T.washV * T.washV * c.thr) * T.S;
     double stall = 1.0 - 0.6 * sig;                                           // controls weaken past stall
-    M.z = qs * C_MEAN * Cm + ctlQ * C_MEAN * 0.62 * c.elev * stall;
-    M.x = qs * B_SPAN * Cl + ctlQ * B_SPAN * 0.105 * c.ail * stall;
-    M.y = qs * B_SPAN * Cn + ctlQ * B_SPAN * (-0.075 * c.rud + 0.012 * c.ail) * stall;
+    M.z = qs * T.c * Cm + ctlQ * T.c * T.elevEff * c.elev * stall;
+    M.x = qs * T.b * Cl + ctlQ * T.b * T.ailEff * c.ail * stall;
+    M.y = qs * T.b * Cn + ctlQ * T.b * (-T.rudEff * c.rud + 0.012 * c.ail) * stall;
+    // engine asymmetric / pitching effects are neglected (no engine-out modelling)
 
-    // ---- landing gear (only when down): spring/damper + tyre friction, steerable nose wheel
-    const bool nearGnd = (s.p.y - terrainH(s.p.x, s.p.z)) < 70.0;      // skip all contact sampling when clearly airborne
+    // ---- landing gear (only when down): oleo spring/damper + tyre friction, steerable nose wheel
+    bool touch = false;
     if (nearGnd && c.gear > 0.85) {
-        for (int i = 0; i < NGEAR; i++) {
-            V3 r = GEAR[i];
+        for (int i = 0; i < T.nGear; i++) {
+            V3 r = T.gear[i];
             V3 pw = s.p + qrot(s.q, r);
             double depth = terrainH(pw.x, pw.z) - pw.y;
             if (depth <= 0) continue;
+            touch = true;
             V3 vw = s.v + qrot(s.q, cross(s.w, r));
-            double K = (i == 0) ? 1.0e6 : 1.7e6, Cd = (i == 0) ? 1.2e5 : 2.6e5;
-            double N = clampd(K * depth - Cd * vw.y, 0, 900000);
+            double Cd = vw.y < 0 ? T.gC[i] : T.gCr[i];                // stiffer on rebound: no bouncing
+            double N = T.gK[i] * depth - Cd * vw.y;
+            if (depth > T.gStroke) N += 6.0 * T.gK[i] * (depth - T.gStroke);   // bottomed out
+            N = clampd(N, 0, 40.0 * T.gK[i] * T.gStatic);
             V3 Fw{0, N, 0};
-            double steer = (i == 0) ? c.rud * 0.5 / (1.0 + len(s.v) / 25.0) : 0.0;     // nosewheel steering fades with speed
+            double vs0 = T.fighter ? 14.0 : 9.0;
+            double steer = (i == 0) ? c.rud * T.steerMax / (1.0 + (len(s.v) / vs0) * (len(s.v) / vs0)) : 0.0;   // tiller authority fades with speed
             V3 f = qrot(s.q, V3{cos(steer), 0, sin(steer)}); f.y = 0;
             V3 sd = qrot(s.q, V3{-sin(steer), 0, cos(steer)}); sd.y = 0;
             double lf = len(f), ls = len(sd);
             if (lf > 1e-6 && ls > 1e-6) {
                 f = f * (1 / lf); sd = sd * (1 / ls);
                 double vf = dot(vw, f), vs = dot(vw, sd);
-                double mu = 0.02 + ((i > 0) ? c.brake * 0.5 : 0.0);
-                Fw = Fw + f * (-N * mu * tanh(vf / 0.6)) + sd * (-N * 1.0 * tanh(vs / 0.25));
+                double mu = T.muRoll + ((i > 0) ? c.brake * T.muBrake : 0.0);
+                double slipV = T.fighter ? 0.30 : 0.45;
+                Fw = Fw + f * (-N * mu * tanh(vf / 0.6)) + sd * (-N * 0.95 * tanh(vs / slipV));
             }
             F = F + Fw;
             M = M + cross(r, qrot(qi, Fw));
         }
     }
+    g_onGround = g_onGround || touch;
     // ---- body scrape points: stiff skid
-    for (int i = 0; nearGnd && i < NSKID; i++) {
-        V3 r = SKID[i];
+    for (int i = 0; nearGnd && i < T.nSkid; i++) {
+        V3 r = T.skid[i];
         V3 pw = s.p + qrot(s.q, r);
         double depth = terrainH(pw.x, pw.z) - pw.y;
         if (depth <= 0) continue;
         V3 vw = s.v + qrot(s.q, cross(s.w, r));
-        double N = clampd(600000 * depth - 60000 * vw.y, 0, 900000);
+        double kS = 12.0 * T.gK[0] * 0.5 + 3.0e5;
+        double N = clampd(kS * depth - 0.1 * kS * vw.y, 0, 60.0 * T.gK[0] * T.gStatic);
         V3 Fw{-N * 0.5 * tanh(vw.x / 0.4), N, -N * 0.5 * tanh(vw.z / 0.4)};
         F = F + Fw;
         M = M + cross(r, qrot(qi, Fw));
@@ -297,15 +454,16 @@ static Dv deriv(const St& s, const Ctl& c) {
     V3 F, M;
     forces(s, c, F, M);
     Dv d;
-    double mass = MASS_EMPTY + g_fuel;
+    double mass = massNow();
     d.dp = s.v;
     d.dv = F * (1.0 / mass);
     Q wq{0, s.w.x, s.w.y, s.w.z};
     Q t = qmul(s.q, wq);
     d.dq = Q{0.5 * t.w, 0.5 * t.x, 0.5 * t.y, 0.5 * t.z};
-    V3 Iw{IXX * s.w.x, IYY * s.w.y, IZZ * s.w.z};
+    const double Ixx = AT->Ixx, Iyy = AT->Iyy, Izz = AT->Izz;
+    V3 Iw{Ixx * s.w.x, Iyy * s.w.y, Izz * s.w.z};
     V3 g = cross(s.w, Iw);
-    d.dw = V3{(M.x - g.x) / IXX, (M.y - g.y) / IYY, (M.z - g.z) / IZZ};
+    d.dw = V3{(M.x - g.x) / Ixx, (M.y - g.y) / Iyy, (M.z - g.z) / Izz};
     return d;
 }
 static St addS(const St& s, const Dv& d, double h) {
@@ -317,6 +475,7 @@ static St addS(const St& s, const Dv& d, double h) {
 }
 static void rk4(double h) {
     St s0 = ac;
+    g_onGround = false;
     Dv k1 = deriv(ac, ctl);
     Dv k2 = deriv(addS(ac, k1, h * 0.5), ctl);
     Dv k3 = deriv(addS(ac, k2, h * 0.5), ctl);
@@ -330,101 +489,152 @@ static void rk4(double h) {
     ac.q.y += (k1.dq.y + 2 * k2.dq.y + 2 * k3.dq.y + k4.dq.y) * hs;
     ac.q.z += (k1.dq.z + 2 * k2.dq.z + 2 * k3.dq.z + k4.dq.z) * hs;
     ac.q = qnorm(ac.q);
+    // remember the sink rate at the moment of first wheel contact (for the landing report)
+    static bool wasOn = false;
+    if (g_onGround && !wasOn) g_touchSink = -s0.v.y;
+    wasOn = g_onGround;
     // g-load (specific force along body up axis) from the velocity change, fuel burn
     V3 acc = (ac.v - s0.v) * (1.0 / h);
     V3 sf = acc + V3{0, 9.81, 0};
     double nz = dot(sf, qrot(ac.q, V3{0, 1, 0})) / 9.81;
     g_nz += (nz - g_nz) * 0.05;
-    double alt = fmax(ac.p.y, 0.0), rho = 1.225 * exp(-alt / 8500.0);
-    double rhoF = pow(rho / 1.225, 0.78);
-    double burn = 0.15 + 1.75 * ctl.thr + 6.6 * ctl.ab * rhoF * 0.0 + 6.6 * ctl.ab;
+    double alt = fmax(ac.p.y - BASE_Y, 0.0), rho = isaRho(alt);
+    double burn;
+    if (AT->fighter) burn = AT->ffIdle + 1.75 * ctl.thr + 6.6 * ctl.ab;
+    else {
+        double rr = rho / 1.225, M_ = len(ac.v) / soundSpeed(alt);
+        double lapse = pow(rr, 0.72) * clampd(1.0 - 0.55 * M_ + 0.08 * M_ * M_, 0.25, 1.0);
+        double lvl = AT->thrIdle + (1.0 - AT->thrIdle) * ctl.thr;
+        burn = AT->ffIdle * AT->nEng * 0.5 + AT->tsfc * lvl * AT->T0 * AT->nEng * lapse * (0.55 + 0.45 * M_);
+    }
     g_fuel = fmax(0.0, g_fuel - burn * h);
 }
 static bool checkCrash() {
+    const AcType& T = *AT;
     double speed = len(ac.v);
-    if (ac.p.y - terrainH(ac.p.x, ac.p.z) > 70.0) return false;
-    for (int i = 0; i < NGEAR + NSKID; i++) {          // touching a lake = ditching = crash
-        V3 pw = ac.p + qrot(ac.q, i < NGEAR ? GEAR[i] : SKID[i - NGEAR]);
+    if (ac.p.y - terrainH(ac.p.x, ac.p.z) > 70.0 + T.b) return false;
+    for (int i = 0; i < T.nGear + T.nSkid; i++) {          // touching a lake = ditching = crash
+        V3 pw = ac.p + qrot(ac.q, i < T.nGear ? T.gear[i] : T.skid[i - T.nGear]);
         if (terrainRaw(pw.x, pw.z) < -0.2 && pw.y < 0.05) return true;
     }
-    if (ctl.gear > 0.85) {                              // gear bottomed out = hard landing
-        for (int i = 0; i < NGEAR; i++) {
-            V3 pw = ac.p + qrot(ac.q, GEAR[i]);
-            if (terrainH(pw.x, pw.z) - pw.y > 0.5) return true;
+    if (ctl.gear > 0.85) {                              // gear bottomed far past its stroke = structural failure
+        for (int i = 0; i < T.nGear; i++) {
+            V3 pw = ac.p + qrot(ac.q, T.gear[i]);
+            if (terrainH(pw.x, pw.z) - pw.y > T.gStroke * 1.25) return true;
         }
     }
     if (speed > 15.0) {                                 // fast body contact
-        for (int i = 0; i < NSKID; i++) {
-            V3 pw = ac.p + qrot(ac.q, SKID[i]);
+        for (int i = 0; i < T.nSkid; i++) {
+            V3 pw = ac.p + qrot(ac.q, T.skid[i]);
             if (terrainH(pw.x, pw.z) - pw.y > 0.12) return true;
         }
     }
     return false;
 }
+static double g_startX = 0;
 static void resetSim() {
-    ac.p = V3{0, BASE_Y + 2.05 - 0.04, 0}; ac.v = V3{0, 0, 0}; ac.q = Q{1, 0, 0, 0}; ac.w = V3{0, 0, 0};
-    ctl = Ctl(); ctl.gear = 1; g_gearPos = 1; g_fuel = 5200; g_nz = 1; crashed = false;
+    const AcType& T = *AT;
+    double gy = -T.gear[1].y;
+    ac.p = V3{g_startX, BASE_Y + gy - T.gStatic, 0}; ac.v = V3{0, 0, 0}; ac.q = Q{1, 0, 0, 0}; ac.w = V3{0, 0, 0};
+    ctl = Ctl(); ctl.gear = 1; g_gearPos = 1; g_fuel = T.fuel0; g_nz = 1; crashed = false;
 }
 static void resetAir() {
-    double a = 0.07;
-    ac.p = V3{300, 1800, 0}; ac.v = V3{190, 0, 0};
+    const AcType& T = *AT;
+    double a = T.fighter ? 0.07 : 0.045;
+    double alt = T.fighter ? 1800 : 3000;
+    ac.p = V3{T.fighter ? 300.0 : 600.0, BASE_Y + alt, 0}; ac.v = V3{T.vCruise * (T.fighter ? 0.76 : 0.66), 0, 0};
     ac.q = Q{cos(a * 0.5), 0, 0, sin(a * 0.5)}; ac.w = V3{0, 0, 0};
-    ctl = Ctl(); ctl.gear = 0; ctl.thr = 0.8; g_gearPos = 0; g_fuel = 5200; g_nz = 1; crashed = false;
+    ctl = Ctl(); ctl.gear = 0; ctl.thr = T.fighter ? 0.8 : 0.30; g_gearPos = 0; g_fuel = T.fuel0; g_nz = 1; crashed = false;
 }
 static void airData(double& V, double& alpha, double& beta) {
     V3 vb = qrot(qconj(ac.q), ac.v);
     V = len(vb);
     alpha = atan2(-vb.y, vb.x);
     beta = asin(clampd(vb.z / fmax(V, 0.5), -1, 1));
-    g_mach = V / soundSpeed(fmax(ac.p.y, 0.0));
+    g_mach = V / soundSpeed(fmax(ac.p.y - BASE_Y, 0.0));
     g_alphaDeg = V > 3.0 ? alpha * 180.0 / PI : 0.0;
 }
 
-// ---------------- fly-by-wire (ASSIST) ----------------
+// ---------------- fly-by-wire (ASSIST) + autopilot ----------------
+// The control law is "dynamic inversion": the stick asks for a pitch / roll rate, and the surface deflection needed for that is
+// computed from the aircraft's actual control power at the current dynamic pressure.  That keeps the response the same from
+// take-off speed to cruise and stops the high-gain oscillations a fixed gain gives at low speed.
 // stick (-1..1): sEl>0 = pull (nose up), sAil>0 = roll right, sRud>0 = nose right
-static double g_pitchHold = 0, g_bankHold = 0;
+static double g_pitchHold = 0;
 static bool g_gMode = false;                 // true = flight-path hold (airborne), false = pitch hold (ground / rotation)
-static double g_trimI = 0;                    // elevator trim integrator (removes steady flight-path error as speed changes)
+static double g_trimI = 0;                   // elevator trim integrator (removes steady flight-path error as speed changes)
+static bool g_ap = false;                    // autopilot: wings-level / heading hold, altitude hold, auto-throttle speed hold
+static double g_apAlt = 0, g_apHdg = 0, g_apSpd = 0; static bool g_apHdgOK = false;
+static double wrapPi(double a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
 static void flyByWire(double sEl, double sAil, double sRud, bool assist, double dt, double& oEl, double& oAil, double& oRud) {
+    const AcType& T = *AT;
     double V, alpha, beta; airData(V, alpha, beta);
     V3 fwd = qrot(ac.q, V3{1, 0, 0}), upv = qrot(ac.q, V3{0, 1, 0}), rgt = qrot(ac.q, V3{0, 0, 1});
-    double pitch = asin(clampd(fwd.y, -1, 1)), bank = atan2(-rgt.y, upv.y);
+    double pitch = asin(clampd(fwd.y, -1, 1)), bank = atan2(-rgt.y, upv.y), hdg = atan2(fwd.z, fwd.x);
     double gam = asin(clampd(ac.v.y / fmax(V, 1.0), -1, 1));
-    if (!assist) { oEl = sEl; oAil = sAil; oRud = sRud; g_pitchHold = pitch; g_gMode = false; g_trimI = 0; return; }
-    bool wantG = V > 75.0 && (ac.p.y - terrainH(ac.p.x, ac.p.z) - 2.0) > 4.0;
+    double aglv = ac.p.y - terrainH(ac.p.x, ac.p.z) - 2.0;
+    if (!assist) { oEl = sEl; oAil = sAil; oRud = sRud; g_pitchHold = pitch; g_gMode = false; g_trimI = 0; g_ap = false; return; }
+    bool wantG = V > T.vG && aglv > 4.0;
     if (wantG && !g_gMode) g_pitchHold = gam;                              // capture current flight path on entering the air
-    if (!wantG) g_gMode = false; else g_gMode = true;
-    double Vs = fmax(V, 45.0);
-    double gs = clampd((250.0 / Vs) * (250.0 / Vs), 0.5, 7.0);            // gain schedule ~ 1/q
-    // ---- pitch: stick commands pitch rate; centred = flight-path hold (like a real FBW jet: it just keeps flying where you pointed it)
+    g_gMode = wantG;
+    if (!wantG) g_ap = false;
+    double alt = ac.p.y - BASE_Y;
+    double rho = isaRho(fmax(alt, 0.0));
+    double Vc = fmax(V, T.vCtl);
+    double qc = 0.5 * rho * (Vc * Vc + T.washV * T.washV * ctl.thr);
+    double effP = fmax(qc * T.S * T.c * T.elevEff / T.Izz, 0.3);           // rad/s^2 of pitch acceleration per unit elevator
+    double effR = fmax(qc * T.S * T.b * T.ailEff / T.Ixx, 0.1);
+    double effY = fmax(qc * T.S * T.b * T.rudEff / T.Iyy, 0.05);
+    // ---- pitch
     double qr = ac.w.z, qCmd;
-    if (fabs(sEl) > 0.03) {
-        qCmd = sEl * (sEl > 0 ? 0.60 : 0.35);                              // rad/s
+    double Vq = fmax(V, 40.0);
+    double qUp = fmin(T.qMax, 9.81 * (T.nzMax - 1.0) / Vq), qDn = fmin(T.qMax * 0.6, 9.81 * (1.0 - T.nzMin) / Vq * 0.6);
+    bool stickEl = fabs(sEl) > 0.03;
+    if (stickEl) {
+        qCmd = sEl > 0 ? sEl * qUp : sEl * qDn;
         g_pitchHold = g_gMode ? gam : pitch;
         g_trimI *= (1.0 - 2.0 * dt);
+        g_apAlt = alt;
     } else {
+        if (g_ap && g_gMode) {                                              // altitude hold: fly the vertical speed that closes the error
+            double vsC = clampd(0.10 * (g_apAlt - alt), -8.0, 8.0);
+            g_pitchHold = asin(clampd(vsC / Vq, -0.15, 0.15));
+        }
         double err = clampd(g_pitchHold - (g_gMode ? gam : pitch), -0.35, 0.35);
         if (g_gMode) g_trimI = clampd(g_trimI + 0.6 * err * dt, -0.35, 0.35);
         qCmd = (g_gMode ? 1.3 : 1.5) * err;
-        if (fabs(bank) < 1.3) qCmd += (9.81 / Vs) * tan(bank) * sin(bank);   // keep the nose up in a banked turn
+        if (fabs(bank) < 1.3) qCmd += (9.81 / Vq) * tan(bank) * sin(bank);   // keep the nose up in a banked turn
     }
-    double el = 0.9 * gs * (qCmd - qr) + g_trimI;
+    double el = T.Kq * (qCmd - qr) / effP + g_trimI;
     double lim = 1.0;
-    lim = fmin(lim, clampd((9.0 - g_nz) / 1.5, 0, 1));
-    lim = fmin(lim, clampd((0.46 - alpha) / 0.10, 0, 1));
-    if (el > 0) el *= lim; else el *= clampd((g_nz + 3.0) / 1.5, 0, 1);
-    if (alpha > 0.50) el -= (alpha - 0.50) * 6.0;                          // stall protection push
+    lim = fmin(lim, clampd((T.nzMax - g_nz) / 1.0, 0, 1));
+    lim = fmin(lim, clampd((T.aLim - alpha) / 0.07, 0, 1));
+    if (el > 0) el *= lim; else el *= clampd((g_nz - T.nzMin) / 1.0, 0, 1);
+    if (alpha > T.aLim + 0.04) el -= (alpha - T.aLim - 0.04) * 6.0;        // stall protection push
     oEl = clampd(el, -1, 1);
-    // ---- roll: stick commands roll rate; centred = wings level (rate-commanded return)
+    // ---- roll: stick commands roll rate; centred = wings level below the hold angle, bank hold above it
     double pr = ac.w.x;
-    double pcmd = sAil * 3.4;
-    if (fabs(sAil) < 0.04 && fabs(bank) < 0.52) pcmd = clampd(-1.3 * bank, -1.5, 1.5);   // below 30 deg the jet levels itself, above it holds the bank
-    double ail = 0.22 * gs * (pcmd - pr);
+    double pcmd = sAil * T.pMax;
+    bool stickAil = fabs(sAil) > 0.04;
+    if (stickAil) g_apHdgOK = false;
+    if (!stickAil) {
+        if (g_ap && g_gMode) {                                              // heading hold: capture once the wings are level
+            if (!g_apHdgOK && fabs(bank) < 0.06 && fabs(pr) < 0.03) { g_apHdg = hdg; g_apHdgOK = true; }
+            if (g_apHdgOK) {
+                double bc = clampd(1.5 * wrapPi(g_apHdg - hdg), -0.44, 0.44);
+                pcmd = clampd(1.2 * (bc - bank), -T.pMax * 0.6, T.pMax * 0.6);
+            } else pcmd = clampd(-1.3 * bank, -T.pMax * 0.5, T.pMax * 0.5);
+        } else if (fabs(bank) < T.bankLvl) pcmd = clampd(-1.3 * bank, -T.pMax * 0.45, T.pMax * 0.45);   // below the hold angle the jet levels itself, above it holds the bank
+        else pcmd = 0;
+    } else if (!T.fighter && ((sAil > 0 && bank > T.bankMax) || (sAil < 0 && bank < -T.bankMax))) pcmd = 0;   // airliner bank-angle protection
+    double ail = T.Kp * (pcmd - pr) / effR;
     oAil = clampd(ail, -1, 1);
-    // ---- yaw: auto-coordination + damper
-    double rud = sRud - 0.12 * ac.w.y * gs * (V > 25 ? 1.0 : 0.0) + 0.6 * beta * (V > 25 ? 1.0 : 0.0);
+    // ---- yaw: auto-coordination + yaw damper
+    double rud = sRud;
+    if (V > 25) rud += (T.fighter ? 2.0 : 1.2) * ac.w.y / effY + (T.fighter ? 0.6 : 1.0) * beta;   // yaw damper + coordination
     oRud = clampd(rud, -1, 1);
 }
+
 
 // ============================ MESH BUILDING ==========================
 struct MV { V3 p, n; float r, g, b, sp; };
@@ -748,6 +958,272 @@ static void buildF15() {
     }
 }
 
+// ====================== AIRLINERS (A320 / 737 / 747) ======================
+// One parametric builder: lofted fuselage, swept tapered wings with winglets, nacelles with fan faces and pylons, tail surfaces
+// with separate elevators and rudder, bogie landing gear.  The fuselage is its own mesh (mFuse) so the flight-deck view can omit it.
+struct AirDef {
+    int kind;
+    double noseX, tailX, R, xn1, xt1, tailRise;                 // fuselage: nose-cone end, tail-cone start
+    double hump, humpX0, humpX1;                                // 747 upper deck
+    double wX, wY, wZ, wSemi, wC0, wC1, wSweep, wDih, wT0, wT1; // wing root LE, semi-span, chords, LE offset
+    double hX, hY, hZ, hSemi, hC0, hC1, hSweep;                 // horizontal tail
+    double vX, vY, vH, vC0, vC1, vSweep;                        // fin
+    int nEng; double engZ[4], engX[4], engY[4], engL, engR;    // nacelles (x = inlet lip)
+    float liv[3];                                                // tail / engine accent colour
+    double winX0, winX1;                                         // passenger window run
+    double nGearX, nGearTop, nGearAxle, nTire, mTire;
+    int nMainLegs; V3 legTop[3], legAxle[3];                     // main legs on the right side (mirrored)
+};
+struct AirGeo {                                                  // hinge data for the animated parts
+    V3 elevP[2], elevAx[2], rudP, rudAx, nose, mainL, mainR, bodyL, bodyR;
+    double elevMax, rudMax; bool body;
+};
+static AirGeo g_ag;
+static AirDef g_ad;
+static Mesh mFuse;
+
+static AirDef airDef(int kind) {
+    AirDef d{};
+    d.kind = kind;
+    if (kind == 0) {          // A320
+        d.noseX = 14.3; d.tailX = -23.3; d.R = 1.98; d.xn1 = 8.6; d.xt1 = -13.0; d.tailRise = 1.7; d.hump = 0;
+        d.wX = 3.9; d.wY = -1.25; d.wZ = 1.7; d.wSemi = 17.9; d.wC0 = 7.2; d.wC1 = 1.55; d.wSweep = -8.8; d.wDih = 0.10; d.wT0 = 0.15; d.wT1 = 0.10;
+        d.hX = -19.4; d.hY = 0.85; d.hZ = 0.8; d.hSemi = 6.2; d.hC0 = 3.6; d.hC1 = 1.2; d.hSweep = -4.2;
+        d.vX = -14.6; d.vY = 1.25; d.vH = 6.0; d.vC0 = 6.2; d.vC1 = 2.4; d.vSweep = -6.4;
+        d.nEng = 2; d.engZ[0] = -5.75; d.engZ[1] = 5.75; d.engX[0] = d.engX[1] = 3.7; d.engY[0] = d.engY[1] = -2.2; d.engL = 4.4; d.engR = 0.98;
+        d.liv[0] = 0.08f; d.liv[1] = 0.22f; d.liv[2] = 0.50f;
+        d.winX0 = 9.0; d.winX1 = -15.0;
+        d.nGearX = 11.8; d.nGearTop = -1.7; d.nGearAxle = -3.25; d.nTire = 0.40; d.mTire = 0.62;
+        d.nMainLegs = 1; d.legTop[0] = V3{-1.1, -1.25, 3.8}; d.legAxle[0] = V3{-1.1, -3.03, 3.8};
+    } else if (kind == 1) {   // 737-800
+        d.noseX = 13.8; d.tailX = -22.6; d.R = 1.88; d.xn1 = 8.2; d.xt1 = -12.5; d.tailRise = 1.6; d.hump = 0;
+        d.wX = 3.5; d.wY = -1.2; d.wZ = 1.6; d.wSemi = 17.9; d.wC0 = 7.0; d.wC1 = 1.5; d.wSweep = -8.8; d.wDih = 0.10; d.wT0 = 0.15; d.wT1 = 0.10;
+        d.hX = -18.9; d.hY = 0.80; d.hZ = 0.75; d.hSemi = 6.4; d.hC0 = 3.7; d.hC1 = 1.3; d.hSweep = -4.3;
+        d.vX = -14.2; d.vY = 1.2; d.vH = 6.1; d.vC0 = 6.0; d.vC1 = 2.2; d.vSweep = -6.6;
+        d.nEng = 2; d.engZ[0] = -5.7; d.engZ[1] = 5.7; d.engX[0] = d.engX[1] = 3.5; d.engY[0] = d.engY[1] = -2.05; d.engL = 4.2; d.engR = 0.90;
+        d.liv[0] = 0.04f; d.liv[1] = 0.16f; d.liv[2] = 0.42f;
+        d.winX0 = 8.4; d.winX1 = -14.5;
+        d.nGearX = 11.2; d.nGearTop = -1.6; d.nGearAxle = -3.1; d.nTire = 0.40; d.mTire = 0.60;
+        d.nMainLegs = 1; d.legTop[0] = V3{-1.0, -1.2, 3.5}; d.legAxle[0] = V3{-1.0, -2.9, 3.5};
+    } else {                  // 747-400
+        d.noseX = 30.2; d.tailX = -36.5; d.R = 3.25; d.xn1 = 20.0; d.xt1 = -22.0; d.tailRise = 3.4;
+        d.hump = 2.1; d.humpX0 = 26.0; d.humpX1 = -3.0;
+        d.wX = 11.9; d.wY = -2.7; d.wZ = 3.0; d.wSemi = 32.2; d.wC0 = 13.0; d.wC1 = 3.3; d.wSweep = -25.8; d.wDih = 0.105; d.wT0 = 0.14; d.wT1 = 0.09;
+        d.hX = -27.8; d.hY = 1.9; d.hZ = 1.6; d.hSemi = 11.0; d.hC0 = 7.4; d.hC1 = 2.6; d.hSweep = -9.2;
+        d.vX = -23.0; d.vY = 3.6; d.vH = 9.9; d.vC0 = 10.0; d.vC1 = 3.8; d.vSweep = -10.2;
+        d.nEng = 4; d.engZ[0] = -12.6; d.engZ[1] = 12.6; d.engZ[2] = -25.4; d.engZ[3] = 25.4;
+        d.engX[0] = d.engX[1] = 2.2; d.engX[2] = d.engX[3] = -3.2; d.engY[0] = d.engY[1] = -3.7; d.engY[2] = d.engY[3] = -2.7; d.engL = 6.2; d.engR = 1.25;
+        d.liv[0] = 0.55f; d.liv[1] = 0.08f; d.liv[2] = 0.10f;
+        d.winX0 = 28.0; d.winX1 = -24.0;
+        d.nGearX = 25.5; d.nGearTop = -2.6; d.nGearAxle = -4.75; d.nTire = 0.55; d.mTire = 0.58;
+        d.nMainLegs = 2; d.legTop[0] = V3{-1.2, -2.6, 5.6}; d.legAxle[0] = V3{-1.2, -4.62, 5.6};
+        d.legTop[1] = V3{-2.4, -2.6, 2.3}; d.legAxle[1] = V3{-2.4, -4.62, 2.3};
+    }
+    return d;
+}
+// fuselage radius / axis height at x
+static double fuR(const AirDef& d, double x) {
+    if (x >= d.xn1) { double u = clampd((d.noseX - x) / (d.noseX - d.xn1), 0, 1); return fmax(0.02, d.R * sqrt(fmax(0.0, 1.0 - pow(1.0 - u, 2.3)))); }
+    if (x >= d.xt1) return d.R;
+    double v = clampd((d.xt1 - x) / (d.xt1 - d.tailX), 0, 1);
+    return fmax(0.10, d.R * pow(fmax(0.0, 1.0 - pow(v, 1.7)), 0.62));
+}
+static double fuY(const AirDef& d, double x) {
+    if (x >= d.xn1) { double u = clampd((d.noseX - x) / (d.noseX - d.xn1), 0, 1); return -0.22 * d.R * pow(1.0 - u, 1.6); }
+    if (x >= d.xt1) return 0.0;
+    double v = clampd((d.xt1 - x) / (d.xt1 - d.tailX), 0, 1);
+    return d.tailRise * pow(v, 1.8);
+}
+static double fuHump(const AirDef& d, double x) {                 // 747 upper deck
+    if (d.hump <= 0 || x > d.humpX0 || x < d.humpX1) return 0;
+    double u = (d.humpX0 - x) / (d.humpX0 - d.humpX1);
+    return d.hump * sstep(0.0, 0.09, u) * (1.0 - sstep(0.55, 1.0, u));
+}
+static void nacelle(Mesh& M, const AirDef& d, double x0, double y, double z, double L, double r, float lr, float lg, float lb) {
+    std::vector<Sec> S;
+    const int n = 9;
+    for (int i = 0; i <= n; i++) {
+        double u = (double)i / n, x = x0 - L * u;
+        double rr = r * (u < 0.12 ? (0.90 + 0.10 * sin(u / 0.12 * PI * 0.5)) : (1.0 - 0.18 * sstep(0.45, 1.0, u)));
+        S.push_back(Sec{x, rr, rr * (d.kind == 1 ? 0.93 : 1.0), y + (d.kind == 1 ? -0.02 : 0.0), z, 2.0});
+    }
+    int b = loftSec(M, S, 24);
+    setCol(M, b, (int)S.size() * 24, 0.90f, 0.91f, 0.92f, 0.35f);
+    for (int k = 0; k < 24; k++) { MV& m = M.v[b + k]; m.r = 0.62f; m.g = 0.63f; m.b = 0.65f; m.sp = 0.7f; }          // bright inlet lip
+    addFan(M, V3{x0 - 0.25, y, z}, V3{1, 0, 0}, V3{0, 1, 0}, V3{0, 0, 1}, r * 0.88, 24, 0.03f, 0.032f, 0.036f, 0.5f);   // fan face
+    addTaper(M, V3{x0 - 0.20, y, z}, V3{x0 + 0.30, y, z}, 0.02, r * 0.26, 12, 0.80f, 0.80f, 0.82f, 0.6f, false);        // spinner
+    for (int bl = 0; bl < 12; bl++) { double a = 2 * PI * bl / 12; addBox(M, V3{x0 - 0.3, y + r * 0.56 * cos(a), z + r * 0.56 * sin(a)}, V3{0.03, r * 0.30 * fabs(sin(a + 0.4)) + 0.02, r * 0.30 * fabs(cos(a + 0.4)) + 0.02}, 0.10f, 0.10f, 0.11f, 0.4f); }
+    addTaper(M, V3{x0 - L, y, z}, V3{x0 - L - 0.9, y, z}, r * 0.62, r * 0.30, 20, 0.30f, 0.30f, 0.32f, 0.6f, true);    // core exhaust cone
+    addTaper(M, V3{x0 - L + 0.3, y, z}, V3{x0 - L - 0.3, y, z}, r * 0.80, r * 0.66, 20, lr, lg, lb, 0.4f, false);       // livery band on the nozzle
+    (void)d;
+}
+static void buildAirliner(int kind) {
+    AirDef d = airDef(kind); g_ad = d;
+    Mesh& M = mBody; Mesh& F = mFuse;
+    const float WR = 0.93f, WG = 0.94f, WB = 0.95f;
+    // ---------------- fuselage ----------------
+    {
+        std::vector<Sec> S;
+        std::vector<double> xs;
+        const int NN = 14, NC = 6, NT = 11;
+        for (int i = 0; i < NN; i++) { double u = (double)i / NN; xs.push_back(d.noseX - (d.noseX - d.xn1) * (1 - pow(1 - u, 1.7))); }   // dense near the tip
+        for (int i = 0; i < NC; i++) xs.push_back(lerp(d.xn1, d.xt1, (double)i / NC));
+        for (int i = 0; i <= NT; i++) { double v = (double)i / NT; xs.push_back(d.xt1 - (d.xt1 - d.tailX) * (1 - pow(1 - v, 1.5))); }
+        // de-duplicate / sort descending
+        std::sort(xs.begin(), xs.end(), [](double a, double b) { return a > b; });
+        for (size_t i = 0; i < xs.size(); i++) {
+            if (i && fabs(xs[i] - xs[i - 1]) < 1e-3) continue;
+            double x = xs[i], r = fuR(d, x), hmp = fuHump(d, x);
+            S.push_back(Sec{x, r, r + hmp * 0.5, fuY(d, x) + hmp * 0.5, 0, 2.1});
+        }
+        const int NK = 44;
+        int b0 = loftSec(F, S, NK);
+        for (size_t j = 0; j < S.size(); j++)
+            for (int k = 0; k < NK; k++) {
+                MV& m = F.v[b0 + j * NK + k];
+                m.r = WR; m.g = WG; m.b = WB; m.sp = 0.30f;
+                double rel = (m.p.y - S[j].yc) / fmax(S[j].hh, 0.1);
+                if (rel < -0.45) { m.r = 0.60f; m.g = 0.62f; m.b = 0.66f; }                                                    // belly in grey
+                if (m.p.x > d.winX1 && m.p.x < d.winX0 && fabs(m.p.z) > 0.5 * S[j].hw) m.sp = 0.07f;                            // passenger window run (shader)
+                if (m.p.x < d.xt1 - 4.0 && rel > -0.2) { m.r = d.liv[0]; m.g = d.liv[1]; m.b = d.liv[2]; }                       // tail-cone livery
+                if (j == 0 || m.p.x > d.noseX - 0.9) { m.r = 0.10f; m.g = 0.10f; m.b = 0.11f; m.sp = 0.5f; }                    // nose radome tip
+            }
+        addFan(F, V3{d.tailX, fuY(d, d.tailX), 0}, V3{-1, 0, 0}, V3{0, 1, 0}, V3{0, 0, 1}, 0.14, 10, 0.25f, 0.25f, 0.27f, 0.5f);   // APU outlet
+        // cheat line as a thin dark band painted on the cabin sides
+        // cockpit windows (dark glass patches) in the glass mesh
+        auto patch = [&](double xa, double xb, double t1, double t2, int nj, int nk) {
+            std::vector<V3> pos((nj + 1) * (nk + 1)), ctr(nj + 1);
+            for (int j = 0; j <= nj; j++) {
+                double x = lerp(xa, xb, (double)j / nj), r = fuR(d, x) * 1.006, hmp = fuHump(d, x) * 0.5, yc = fuY(d, x) + hmp;
+                ctr[j] = V3{x, yc, 0};
+                for (int k = 0; k <= nk; k++) { double th = lerp(t1, t2, (double)k / nk); pos[j * (nk + 1) + k] = V3{x, yc + (r + hmp) * 1.002 * sin(th), r * cos(th)}; }
+            }
+            int b = addGridX(mGlass, pos, ctr, nj + 1, nk + 1, false);
+            setCol(mGlass, b, (nj + 1) * (nk + 1), 0.12f, 0.15f, 0.18f, 0.9f);
+        };
+        double wx = d.noseX - (kind == 2 ? 6.2 : 4.2);                                                                       // windscreen front edge
+        for (int sd = 0; sd < 2; sd++) {
+            double a1 = sd ? 28.0 * PI / 180 : 114.0 * PI / 180, a2 = sd ? 66.0 * PI / 180 : 152.0 * PI / 180;
+            patch(wx + 1.6, wx - 0.2, a1, a2, 3, 4);                                    // front windows
+            double s1 = sd ? 6.0 * PI / 180 : 150.0 * PI / 180 + 0.45, s2 = sd ? 28.0 * PI / 180 : 174.0 * PI / 180 + 0.45;
+            (void)s1; (void)s2;
+            patch(wx - 0.35, wx - 1.5, sd ? 10.0 * PI / 180 : 156.0 * PI / 180, sd ? 34.0 * PI / 180 : 180.0 * PI / 180, 2, 3);   // side windows
+        }
+    }
+    // ---------------- wings (+ winglets) ----------------
+    for (int sd = -1; sd <= 1; sd += 2) {
+        V3 D = norm(V3{0, d.wDih, (double)sd});
+        double semi = d.wSemi - d.wZ;
+        int nSp = 16, nAf = 16;
+        int wb = loft(M, V3{d.wX, d.wY, sd * d.wZ}, D, semi / fabs(D.z), d.wC0, d.wC1, d.wSweep, d.wT0, d.wT1, V3{0, 1, 0}, nSp, nAf, 0.035, true);
+        int wn = (nSp + 1) * 2 * nAf;
+        setCol(M, wb, wn, 0.86f, 0.87f, 0.89f, 0.30f);
+        for (int j = 0; j <= nSp; j++)
+            for (int k = 0; k < 2 * nAf; k++) {
+                MV& m = M.v[wb + j * 2 * nAf + k];
+                double xc; int sg; afK(k, nAf, xc, sg);
+                if (xc > 0.72 && j > 1) { m.r = 0.70f; m.g = 0.72f; m.b = 0.75f; }                                          // flaps / ailerons tone
+                if (xc < 0.05) { m.r = 0.72f; m.g = 0.73f; m.b = 0.76f; m.sp = 0.5f; }
+                if (sg > 0 && j > 1 && xc > 0.35 && xc < 0.70 && j % 4 == 0) { m.r = 0.78f; m.g = 0.79f; m.b = 0.82f; }
+            }
+        // winglet at the tip
+        V3 tip = V3{d.wX + d.wSweep, d.wY + d.wDih * semi, sd * d.wSemi};
+        double wh = kind == 2 ? 3.6 : (kind == 1 ? 2.8 : 2.0);
+        V3 Dw = norm(V3{-0.35, 1.0, sd * 0.22});
+        int gb = loft(M, tip + V3{-0.3, 0, -sd * 0.1}, Dw, wh, d.wC1 * 1.05, d.wC1 * 0.45, -d.wC1 * (kind == 2 ? 1.8 : 1.2), 0.09, 0.06, V3{0, 0, (double)sd}, 8, 10, 0.0, true);
+        setCol(M, gb, 9 * 20, d.liv[0] * 0.8f + 0.2f, d.liv[1] * 0.8f + 0.2f, d.liv[2] * 0.8f + 0.2f, 0.35f);
+        // wing-body fairing
+        addBox(M, V3{d.wX - d.wC0 * 0.45, d.wY - 0.25, sd * (d.R * 0.92)}, V3{d.wC0 * 0.55, 0.30, d.R * 0.20}, 0.82f, 0.83f, 0.85f, 0.3f);
+        // slat/flap track fairings
+        for (int f = 0; f < 3; f++) {
+            double s = 0.30 + 0.22 * f;
+            addTaper(M, V3{d.wX + d.wSweep * s - d.wC0 * (1 - s) * 0.25 - 0.6, d.wY + d.wDih * semi * s - 0.28, sd * (d.wZ + semi * s)}, V3{d.wX + d.wSweep * s - d.wC0 * (1 - s) * 0.7 - 1.6, d.wY + d.wDih * semi * s - 0.34, sd * (d.wZ + semi * s)}, 0.16, 0.03, 10, 0.80f, 0.81f, 0.83f, 0.35f, true);
+        }
+    }
+    // ---------------- engines + pylons ----------------
+    for (int e = 0; e < d.nEng; e++) {
+        double z = d.engZ[e], x0 = d.engX[e], y = d.engY[e];
+        nacelle(M, d, x0, y, z, d.engL, d.engR, d.liv[0], d.liv[1], d.liv[2]);
+        double wingYat = d.wY + d.wDih * (fabs(z) - d.wZ);
+        double sLE = (fabs(z) - d.wZ) / (d.wSemi - d.wZ);
+        double xLE = d.wX + d.wSweep * sLE;
+        addBox(M, V3{(x0 + (xLE - d.wC0 * 0.3)) * 0.5 - 0.3, (y + d.engR * 0.95 + wingYat) * 0.5 + 0.1, z}, V3{fabs(x0 - (xLE - d.wC0 * 0.3)) * 0.5 + 0.9, fabs(y + d.engR * 0.95 - wingYat) * 0.5 + 0.12, 0.10}, 0.84f, 0.85f, 0.87f, 0.3f);
+    }
+    // ---------------- tail surfaces ----------------
+    for (int sd = -1; sd <= 1; sd += 2) {
+        V3 D = norm(V3{0, 0.10, (double)sd});
+        double fr = 0.70, semi = d.hSemi;
+        double Lh = semi / fabs(D.z);
+        int hb = loft(M, V3{d.hX, d.hY, sd * d.hZ}, D, Lh, d.hC0 * fr, d.hC1 * fr, d.hSweep, 0.10, 0.07, V3{0, 1, 0}, 10, 12, 0.0, true);
+        setCol(M, hb, 11 * 24, 0.86f, 0.87f, 0.89f, 0.30f);
+        Mesh& E = sd < 0 ? mStabL : mStabR;
+        int eb = loft(E, V3{d.hX - fr * d.hC0, d.hY + D.y * 0, sd * d.hZ}, D, Lh, (1 - fr) * d.hC0, (1 - fr) * d.hC1, d.hSweep - fr * (d.hC1 - d.hC0), 0.08, 0.06, V3{0, 1, 0}, 10, 8, 0.0, true);
+        setCol(E, eb, 11 * 16, 0.82f, 0.83f, 0.86f, 0.30f);
+        int i = sd < 0 ? 0 : 1;
+        g_ag.elevP[i] = V3{d.hX - fr * d.hC0, d.hY, sd * d.hZ};
+        g_ag.elevAx[i] = norm(V3{d.hSweep - fr * (d.hC1 - d.hC0), D.y * Lh, sd * semi});
+    }
+    {
+        double fr = 0.66;
+        V3 D = norm(V3{-0.05, 1.0, 0});
+        double Lv = d.vH / D.y;
+        int vb = loft(M, V3{d.vX, d.vY, 0}, D, Lv, d.vC0 * fr, d.vC1 * fr, d.vSweep, 0.12, 0.08, V3{0, 0, 1}, 12, 12, 0.0, true);
+        setCol(M, vb, 13 * 24, d.liv[0], d.liv[1], d.liv[2], 0.32f);
+        int rb = loft(mRudL, V3{d.vX - fr * d.vC0, d.vY, 0}, D, Lv, (1 - fr) * d.vC0, (1 - fr) * d.vC1, d.vSweep - fr * (d.vC1 - d.vC0), 0.09, 0.06, V3{0, 0, 1}, 10, 8, 0.0, true);
+        setCol(mRudL, rb, 11 * 16, d.liv[0], d.liv[1], d.liv[2], 0.32f);
+        g_ag.rudP = V3{d.vX - fr * d.vC0, d.vY, 0};
+        g_ag.rudAx = norm(V3{d.vSweep - fr * (d.vC1 - d.vC0), Lv * D.y, 0});
+        addBox(M, V3{d.vX - 0.4, d.vY + 0.15, 0}, V3{d.vC0 * 0.5, 0.2, 0.25}, 0.9f, 0.9f, 0.92f, 0.3f);                       // dorsal fairing
+    }
+    // ---------------- lights ----------------
+    {
+        V3 tip = V3{d.wX + d.wSweep - d.wC1 * 0.5, d.wY + d.wDih * (d.wSemi - d.wZ) + 0.1, d.wSemi};
+        addBox(M, V3{tip.x, tip.y, -tip.z}, V3{0.10, 0.05, 0.07}, 1.0f, 0.05f, 0.05f, 2.0f);
+        addBox(M, V3{tip.x, tip.y, tip.z}, V3{0.10, 0.05, 0.07}, 0.05f, 1.0f, 0.15f, 2.0f);
+        addBox(M, V3{d.tailX + 0.4, fuY(d, d.tailX) + 0.4, 0}, V3{0.10, 0.08, 0.08}, 1.0f, 1.0f, 0.95f, 2.0f);
+        addBox(M, V3{d.vX - d.vC0 + d.vSweep + 0.6, d.vY + d.vH + 0.08, 0}, V3{0.12, 0.05, 0.05}, 1.0f, 0.95f, 0.9f, 2.0f);
+        addBox(M, V3{d.wX - 0.3, d.wY + 0.45, d.R}, V3{0.2, 0.05, 0.05}, 1.0f, 0.15f, 0.1f, 2.0f);                              // beacon-ish
+    }
+    // ---------------- landing gear ----------------
+    auto wheel = [&](Mesh& G, V3 c, double r, double w, int zs) {
+        addCyl(G, c + V3{0, 0, -w * 0.5}, c + V3{0, 0, w * 0.5}, r, 26, 0.035f, 0.035f, 0.04f, true);
+        addFan(G, c + V3{0, 0, zs * (w * 0.5 + 0.003)}, V3{0, 0, (double)zs}, V3{1, 0, 0}, V3{0, 1, 0}, r * 0.55, 18, 0.62f, 0.63f, 0.66f, 0.6f);
+    };
+    {
+        Mesh& N = mNoseGear;
+        double ax = d.nGearAxle;
+        addCyl(N, V3{d.nGearX, d.nGearTop, 0}, V3{d.nGearX - 0.1, ax, 0}, 0.11, 12, 0.72f, 0.72f, 0.74f, true);
+        addCyl(N, V3{d.nGearX - 0.1, ax, -0.25}, V3{d.nGearX - 0.1, ax, 0.25}, 0.04, 8, 0.55f, 0.55f, 0.57f, true);
+        wheel(N, V3{d.nGearX - 0.1, ax, -0.2}, d.nTire, 0.22, -1); wheel(N, V3{d.nGearX - 0.1, ax, 0.2}, d.nTire, 0.22, 1);
+        addBox(N, V3{d.nGearX + 0.15, (d.nGearTop + ax) * 0.5, 0}, V3{0.03, (d.nGearTop - ax) * 0.25, 0.06}, 0.28f, 0.28f, 0.30f, 0.3f);
+        addCyl(N, V3{d.nGearX + 0.4, d.nGearTop - 0.1, 0}, V3{d.nGearX - 0.05, ax + 0.2, 0}, 0.03, 8, 0.2f, 0.2f, 0.22f, false);
+        g_ag.nose = V3{d.nGearX, d.nGearTop, 0};
+    }
+    for (int sd = -1; sd <= 1; sd += 2) {
+        for (int l = 0; l < d.nMainLegs; l++) {
+            Mesh& G = (l == 0) ? (sd < 0 ? mMainL : mMainR) : (sd < 0 ? mSpbk : mRudR);
+            V3 top = d.legTop[l], ax = d.legAxle[l];
+            top.z *= sd; ax.z *= sd;
+            addCyl(G, top, ax + V3{0, 0.1, 0}, 0.14, 14, 0.74f, 0.74f, 0.76f, true);
+            addCyl(G, top + V3{0.2, -0.2, 0}, ax + V3{0.35, 0.3, 0}, 0.045, 8, 0.2f, 0.2f, 0.22f, false);                 // drag brace
+            if (kind == 2) {                                                                                                 // 4-wheel bogie
+                addCyl(G, ax + V3{-0.75, 0, 0}, ax + V3{0.75, 0, 0}, 0.09, 10, 0.5f, 0.5f, 0.52f, true);
+                for (int a = -1; a <= 1; a += 2) for (int b = -1; b <= 1; b += 2) wheel(G, ax + V3{a * 0.78, 0, b * 0.28}, d.mTire, 0.32, b);
+            } else {
+                addCyl(G, ax + V3{0, 0, -0.6}, ax + V3{0, 0, 0.6}, 0.07, 10, 0.5f, 0.5f, 0.52f, true);
+                for (int b = -1; b <= 1; b += 2) wheel(G, ax + V3{0, 0, b * 0.42}, d.mTire, 0.40, b);
+            }
+        }
+    }
+    g_ag.mainL = V3{d.legTop[0].x, d.legTop[0].y, -d.legTop[0].z}; g_ag.mainR = V3{d.legTop[0].x, d.legTop[0].y, d.legTop[0].z};
+    g_ag.bodyL = V3{d.legTop[1].x, d.legTop[1].y, -d.legTop[1].z}; g_ag.bodyR = V3{d.legTop[1].x, d.legTop[1].y, d.legTop[1].z};
+    g_ag.body = d.nMainLegs > 1;
+    g_ag.elevMax = 0.40; g_ag.rudMax = 0.45;
+    // tiny pilot placeholder (keeps the mesh upload path uniform)
+    addBox(mPilot, V3{0, -50, 0}, V3{0.01, 0.01, 0.01}, 0.1f, 0.1f, 0.1f, 0.1f);
+}
+
+
 // ====================== WORLD (airfield, towns, windsock) ======================
 static void addOBox(Mesh& M, V3 c, V3 ex, V3 ey, V3 ez, double hx, double hy, double hz, float r, float g, float b, float sp) {
     V3 A = ex * hx, B = ey * hy, D = ez * hz;
@@ -780,16 +1256,16 @@ static void addBuilding(Mesh& M, V3 c, double sx, double sy, double sz, double r
 static void buildWorld() {
     Mesh& M = mWorld;
     double gy = BASE_Y;
-    addBuilding(M, V3{300, gy, 128}, 32, 9, 22, 4.5, 0.62f, 0.64f, 0.66f, 0.30f, 0.32f, 0.36f);   // hangars
-    addBuilding(M, V3{372, gy, 128}, 32, 9, 22, 4.5, 0.62f, 0.64f, 0.66f, 0.30f, 0.32f, 0.36f);
-    addBuilding(M, V3{444, gy, 128}, 32, 9, 22, 4.5, 0.60f, 0.56f, 0.50f, 0.30f, 0.32f, 0.36f);
+    addBuilding(M, V3{300, gy, 200}, 32, 9, 22, 4.5, 0.62f, 0.64f, 0.66f, 0.30f, 0.32f, 0.36f);   // hangars
+    addBuilding(M, V3{372, gy, 200}, 32, 9, 22, 4.5, 0.62f, 0.64f, 0.66f, 0.30f, 0.32f, 0.36f);
+    addBuilding(M, V3{444, gy, 200}, 32, 9, 22, 4.5, 0.60f, 0.56f, 0.50f, 0.30f, 0.32f, 0.36f);
     addBuilding(M, V3{180, gy, 100}, 9, 4, 7, 2.0, 0.85f, 0.82f, 0.76f, 0.45f, 0.20f, 0.16f);     // office
     addBuilding(M, V3{110, gy, 96}, 4.5, 16, 4.5, 0.0, 0.85f, 0.85f, 0.86f, 0.35f, 0.35f, 0.38f);  // tower shaft
     addBuilding(M, V3{110, gy + 16, 96}, 7.5, 3.4, 7.5, 0.0, 0.10f, 0.16f, 0.20f, 0.85f, 0.85f, 0.86f); // tower cab
     addBuilding(M, V3{110, gy + 19.4, 96}, 0.2, 5.0, 0.2, 0.0, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f);     // mast
     for (int i = 0; i < 4; i++) {                                                                        // fuel tanks
-        addCyl(M, V3{560 + i * 22.0, gy, 112}, V3{560 + i * 22.0, gy + 8, 112}, 8.5, 24, 0.80f, 0.80f, 0.78f, true);
-        addBuilding(M, V3{560 + i * 22.0, gy + 8, 112}, 0.8, 0.8, 0.8, 0.0, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f);
+        addCyl(M, V3{760 + i * 22.0, gy, 230}, V3{760 + i * 22.0, gy + 8, 230}, 8.5, 24, 0.80f, 0.80f, 0.78f, true);
+        addBuilding(M, V3{760 + i * 22.0, gy + 8, 230}, 0.8, 0.8, 0.8, 0.0, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f);
     }
     // windsock near the threshold
     {
@@ -804,8 +1280,8 @@ static void buildWorld() {
         }
     }
     // runway edge lights
-    for (int i = 0; i <= 1300; i += 50)
-        for (int sd = -1; sd <= 1; sd += 2) addBox(M, V3{(double)i, gy + 0.12, sd * 24.5}, V3{0.1, 0.12, 0.1}, 1.0f, 0.9f, 0.4f, 2.0f);
+    for (int i = 0; i <= (int)RWY_LEN; i += 50)
+        for (int sd = -1; sd <= 1; sd += 2) addBox(M, V3{(double)i, gy + 0.12, sd * (RWY_HW + 2.5)}, V3{0.1, 0.12, 0.1}, 1.0f, 0.9f, 0.4f, 2.0f);
     // towns: street grid 48 m, houses on lots
     static const float WALL[6][3] = {{0.86f, 0.84f, 0.78f}, {0.78f, 0.74f, 0.66f}, {0.62f, 0.64f, 0.66f}, {0.84f, 0.80f, 0.60f}, {0.72f, 0.46f, 0.38f}, {0.90f, 0.90f, 0.88f}};
     static const float ROOF[5][3] = {{0.42f, 0.16f, 0.12f}, {0.30f, 0.26f, 0.24f}, {0.25f, 0.30f, 0.36f}, {0.48f, 0.26f, 0.14f}, {0.18f, 0.18f, 0.20f}};
@@ -834,14 +1310,15 @@ static void buildWorld() {
 }
 
 // ====================== COCKPIT ======================
-static const V3 EYE{4.20, 1.02, 0.0};
+static V3 EYE{4.20, 1.02, 0.0};
 static const double PAN_T = 0.30;                 // instrument-panel tilt (top leans away from the pilot)
-static const V3 PST{4.78, -0.04, 0.0};            // stick pivot
-static const V3 THR0{3.98, 0.0, 0.0};             // throttle: idle position offset base
-static const double THR_TRAVEL = 0.52;
+static V3 PST{4.78, -0.04, 0.0};            // stick pivot
+static V3 THR0{3.98, 0.0, 0.0};             // throttle: idle position offset base
+static double THR_TRAVEL = 0.52;
+static V3 PAN_O{4.90, 0.04, 0};
 static V3 PUp() { return V3{sin(PAN_T), cos(PAN_T), 0}; }
 static V3 PNm() { return V3{-cos(PAN_T), sin(PAN_T), 0}; }
-static V3 PO(double u, double v, double h = 0) { return V3{4.90, 0.04, 0} + V3{0, 0, u} + PUp() * v + PNm() * h; }
+static V3 PO(double u, double v, double h = 0) { return PAN_O + V3{0, 0, u} + PUp() * v + PNm() * h; }
 
 static void panelScreen(Mesh& M, double u, double v, double w, double h) {
     V3 Up = PUp(), Np = PNm(), ez{0, 0, 1};
@@ -995,6 +1472,116 @@ static void buildCockpit() {
     }
 }
 
+// ====================== AIRLINER FLIGHT DECK ======================
+// Built relative to the captain's eye point so one routine serves all three airliners.
+static void buildCockpitAirliner(int kind) {
+    Mesh& M = mCockpit;
+    const V3 X{1, 0, 0}, Y{0, 1, 0}, Z{0, 0, 1};
+    const V3 E = EYE;
+    V3 Up = PUp(), Np = PNm();
+    const float DK = 0.085f;
+    auto R3 = [&](double dx, double dy, double dz) { return V3{E.x + dx, E.y + dy, E.z + dz}; };
+    // main panel slab (tilted) + coaming
+    addOBox(M, PO(0, 0.36, -0.03), Np, Up, Z, 0.03, 0.37, 0.62, DK, DK, DK + 0.005f, 0.25f);
+    addOBox(M, PO(0, -0.12, -0.02), X, Y, Z, 0.10, 0.18, 0.62, 0.065f, 0.065f, 0.07f, 0.2f);          // lower panel / knee
+    // glareshield with the autopilot control panel
+    {
+        V3 A = R3(0.50, -0.165, 0), B = R3(1.15, -0.205, 0), D = PO(0, 0.72, 0.0);
+        for (int s = 0; s < 7; s++) {
+            double u0 = -0.72 + 0.24 * s, u1 = u0 + 0.24;
+            addQuadFace(M, V3{A.x, A.y, E.z + u0}, V3{B.x, B.y, E.z + u0}, V3{B.x, B.y, E.z + u1}, V3{A.x, A.y, E.z + u1}, norm(V3{0.1, 1, 0}), 0.05f, 0.05f, 0.055f, 0.45f);
+            addQuadFace(M, V3{A.x, A.y, E.z + u0}, V3{D.x, D.y, E.z + u0}, V3{D.x, D.y, E.z + u1}, V3{A.x, A.y, E.z + u1}, norm(V3{-0.5, -0.3, 0}), 0.055f, 0.055f, 0.06f, 0.3f);
+        }
+        addOBox(M, R3(0.88, -0.165, 0.30), X, Y, Z, 0.06, 0.025, 0.28, 0.16f, 0.16f, 0.17f, 0.4f);   // MCP / FCU
+        for (int i = 0; i < 9; i++) addOBox(M, R3(0.86, -0.135, 0.06 + 0.055 * i), X, Y, Z, 0.012, 0.006, 0.014, 0.82f, 0.82f, 0.85f, 0.4f);   // MCP buttons
+        for (int i = 0; i < 4; i++) addSphere(M, R3(0.90, -0.14, 0.12 + 0.12 * i), 0.016, 0.014, 0.016, 10, 6, 0.55f, 0.55f, 0.6f, 0.6f);   // knobs
+        addOBox(M, R3(0.86, -0.136, 0.62), X, Y, Z, 0.014, 0.004, 0.034, 0.10f, 0.45f, 0.18f, 0.9f);      // AP engage light bar
+    }
+    // screens: PFD, ND, engine/warning display, system display
+    panelScreen(M, -0.16, 0.43, 0.215, 0.215);
+    panelScreen(M, 0.115, 0.43, 0.215, 0.215);
+    panelScreen(M, 0.385, 0.53, 0.150, 0.150);
+    panelScreen(M, 0.385, 0.33, 0.150, 0.150);
+    panelDial(M, -0.42, 0.40, 0.055);                                                                // standby gauges
+    panelDial(M, -0.42, 0.55, 0.055);
+    for (int i = 0; i < 9; i++) addOBox(M, PO(-0.50 + i * 0.125, 0.665, 0.006), Np, Up, Z, 0.006, 0.014, 0.027, 0.03f, 0.03f, 0.035f, 0.6f);   // annunciators
+    for (int i = 0; i < 12; i++) addOBox(M, PO(-0.38 + i * 0.07, 0.085, 0.006), Np, Up, Z, 0.006, 0.012, 0.015, 0.16f, 0.16f, 0.18f, 0.35f);
+    for (int i = 0; i < 4; i++) toggle(M, PO(-0.45 + i * 0.08, 0.17, 0.001), Np, Up, (i & 1) ? 1 : -1);
+    // landing-gear lever panel
+    addOBox(M, PO(0.385, 0.13, 0.004), Np, Up, Z, 0.006, 0.07, 0.05, 0.10f, 0.10f, 0.11f, 0.4f);
+    // enclosure: floor, side walls with window sills, pillars, roof / overhead
+    addOBox(M, R3(0.2, -0.98, 0.5), X, Y, Z, 1.8, 0.02, 1.6, 0.06f, 0.06f, 0.065f, 0.15f);
+    addOBox(M, R3(0.2, -0.50, -1.62), X, Y, Z, 1.8, 0.47, 0.03, 0.12f, 0.125f, 0.135f, 0.15f);       // left wall
+    addOBox(M, R3(0.2, -0.50, 2.55), X, Y, Z, 1.8, 0.47, 0.03, 0.12f, 0.125f, 0.135f, 0.15f);        // right wall
+    addOBox(M, R3(0.2, -0.04, -1.50), X, Y, Z, 1.6, 0.025, 0.14, 0.07f, 0.07f, 0.075f, 0.35f);       // left sill
+    addOBox(M, R3(0.2, -0.04, 2.45), X, Y, Z, 1.6, 0.025, 0.14, 0.07f, 0.07f, 0.075f, 0.35f);
+    addOBox(M, R3(-0.4, 0.58, 0.5), X, Y, Z, 1.4, 0.03, 1.55, 0.13f, 0.135f, 0.145f, 0.2f);          // roof
+    addOBox(M, R3(0.55, 0.62, 0.5), X, Y, Z, 0.55, 0.05, 0.5, 0.07f, 0.07f, 0.075f, 0.3f);           // overhead panel
+    for (int i = 0; i < 8; i++) for (int k = 0; k < 4; k++) toggle(M, R3(0.30 + 0.09 * k, 0.58, 0.05 + 0.115 * i), V3{0, -1, 0}, X * 0.9, (i + k) & 1 ? 1 : -1);
+    // pillars between the windscreen panels and the side windows
+    auto pillar = [&](double dx, double dz, double lean) {
+        V3 b = R3(dx, -0.06, dz), t = R3(dx + 0.10 + lean, 0.60, dz + lean * 0.2);
+        addTaper(M, b, t, 0.034, 0.028, 8, 0.07f, 0.07f, 0.075f, 0.3f, true);
+    };
+    pillar(1.28, -0.92, 0.05); pillar(1.32, 0.52, 0.0); pillar(1.30, 1.95, -0.05); pillar(0.60, -1.42, 0.12); pillar(0.62, 2.35, -0.12);
+    addTaper(M, R3(1.40, 0.55, -1.0), R3(1.40, 0.55, 2.2), 0.04, 0.04, 8, 0.07f, 0.07f, 0.075f, 0.3f, true);       // windscreen header
+    // centre pedestal with thrust levers, flap and spoiler levers
+    addOBox(M, R3(0.55, -0.80, 0.52), X, Y, Z, 0.55, 0.20, 0.17, 0.09f, 0.09f, 0.10f, 0.25f);
+    addOBox(M, R3(0.55, -0.595, 0.52), X, Y, Z, 0.50, 0.012, 0.16, 0.11f, 0.11f, 0.12f, 0.35f);
+    addOBox(M, R3(0.30, -0.585, 0.52), X, Y, Z, 0.10, 0.003, 0.15, 0.04f, 0.04f, 0.05f, 0.3f);
+    for (int i = 0; i < 8; i++) addOBox(M, R3(0.62 + 0.05 * (i / 4), -0.58, 0.40 + 0.06 * (i % 4)), X, Y, Z, 0.012, 0.005, 0.012, 0.3f, 0.3f, 0.32f, 0.3f);
+    // lever stalks that stay static: flap lever (hotspot 7) and speed-brake lever (hotspot 8)
+    addTaper(M, R3(0.78, -0.59, 0.60), R3(0.78, -0.43, 0.60), 0.011, 0.011, 8, 0.4f, 0.4f, 0.42f, 0.5f, true);
+    addSphere(M, R3(0.78, -0.42, 0.60), 0.026, 0.022, 0.026, 10, 6, 0.18f, 0.18f, 0.20f, 0.5f);
+    addTaper(M, R3(0.78, -0.59, 0.46), R3(0.74, -0.45, 0.46), 0.011, 0.011, 8, 0.4f, 0.4f, 0.42f, 0.5f, true);
+    addSphere(M, R3(0.74, -0.44, 0.46), 0.026, 0.020, 0.030, 10, 6, 0.75f, 0.15f, 0.10f, 0.5f);
+    // thrust levers (mThrottle, translated along +x by the throttle position)
+    {
+        Mesh& T = mThrottle;
+        int n = AT->nEng;
+        for (int i = 0; i < n; i++) {
+            double z = E.z + 0.52 - 0.085 * (n - 1) * 0.5 + 0.085 * i;
+            addTaper(T, V3{THR0.x, E.y - 0.59, z}, V3{THR0.x - 0.02, E.y - 0.40, z}, 0.013, 0.011, 8, 0.12f, 0.12f, 0.13f, 0.5f, true);
+            addOBox(T, V3{THR0.x - 0.03, E.y - 0.385, z}, X, Y, Z, 0.045, 0.020, 0.024, 0.14f, 0.14f, 0.15f, 0.55f);
+            addOBox(T, V3{THR0.x - 0.03, E.y - 0.363, z}, X, Y, Z, 0.040, 0.004, 0.020, 0.55f, 0.55f, 0.58f, 0.6f);
+        }
+    }
+    // gear lever
+    {
+        Mesh& G = mGearHandle;
+        V3 b = PO(0.385, 0.155, 0.004);
+        addTaper(G, b, b + Np * 0.04, 0.008, 0.008, 8, 0.4f, 0.4f, 0.42f, 0.5f, true);
+        addSphere(G, b + Np * 0.052, 0.020, 0.020, 0.020, 10, 6, 0.85f, 0.85f, 0.88f, 0.6f);
+    }
+    // sidestick (A320) or control wheel (Boeing)
+    {
+        Mesh& S = mStick;
+        if (kind == 0) {
+            V3 p = PST;                                                                                // hinge on the left console
+            addOBox(M, V3{p.x - 0.02, p.y - 0.10, p.z}, X, Y, Z, 0.16, 0.05, 0.10, 0.08f, 0.08f, 0.09f, 0.25f);
+            addTaper(S, p, p + V3{-0.03, 0.12, 0}, 0.020, 0.016, 10, 0.10f, 0.10f, 0.11f, 0.5f, true);
+            addOBox(S, p + V3{-0.035, 0.19, 0}, X, Y, Z, 0.032, 0.075, 0.026, 0.07f, 0.07f, 0.08f, 0.6f);
+            addSphere(S, p + V3{-0.01, 0.27, 0}, 0.03, 0.018, 0.026, 10, 6, 0.08f, 0.08f, 0.09f, 0.6f);
+            addOBox(S, p + V3{0.01, 0.22, 0}, X, Y, Z, 0.010, 0.010, 0.012, 0.8f, 0.1f, 0.1f, 0.5f);         // red pb
+        } else {
+            V3 p = PST;                                                                                // wheel centre
+            addTaper(S, p + V3{0.05, -0.30, 0}, p + V3{0.0, 0.0, 0}, 0.030, 0.026, 10, 0.10f, 0.10f, 0.11f, 0.5f, true);   // column stub
+            const int N = 16;
+            for (int i = 0; i < N; i++) {
+                double a0 = 2 * PI * i / N, a1 = 2 * PI * (i + 1) / N;
+                V3 q0 = p + V3{0, 0.17 * sin(a0), 0.17 * cos(a0)}, q1 = p + V3{0, 0.17 * sin(a1), 0.17 * cos(a1)};
+                addCyl(S, q0, q1, 0.016, 7, 0.08f, 0.08f, 0.09f, false);
+            }
+            addTaper(S, p + V3{0, 0, -0.17}, p + V3{0, 0, 0.17}, 0.012, 0.012, 8, 0.1f, 0.1f, 0.11f, 0.5f, true);
+            addTaper(S, p + V3{0, 0, 0}, p + V3{0, 0.17, 0}, 0.012, 0.012, 8, 0.1f, 0.1f, 0.11f, 0.5f, true);
+            addSphere(S, p, 0.045, 0.045, 0.045, 12, 8, 0.12f, 0.12f, 0.13f, 0.6f);
+        }
+    }
+    // captain's seat back / headrest hints (visible when looking aside)
+    addOBox(M, R3(-0.55, -0.35, 0.0), X, Y, Z, 0.06, 0.45, 0.25, 0.10f, 0.10f, 0.12f, 0.2f);
+}
+
+
 // ============================ GL SHADERS =============================
 // (GLSL ES 1.00).  Linear-light shading, ACES tonemap, analytic sky, height fog,
 // procedural terrain with towns + cloud shadows, camouflaged F-15 / interior / glass shader.
@@ -1071,23 +1658,23 @@ float airfield(vec2 p, float aa, out vec3 alb){
   float nz = vn(p * 0.35) * 0.6 + vn(p * 2.7) * 0.4;
   vec3 asph = vec3(0.040, 0.041, 0.045) * (0.8 + 0.5 * nz);
   vec3 conc = vec3(0.20, 0.195, 0.18) * (0.85 + 0.3 * nz);
-  float rw = boxM(p, vec2(0.0, -22.0), vec2(1300.0, 22.0), aa);
-  float sh = boxM(p, vec2(-8.0, -27.0), vec2(1308.0, 27.0), aa);
-  float tw = boxM(p, vec2(-30.0, 52.0), vec2(1330.0, 60.0), aa);
-  float cn = max(boxM(p, vec2(36.0, 22.0), vec2(44.0, 52.0), aa), boxM(p, vec2(1256.0, 22.0), vec2(1264.0, 52.0), aa));
-  float ap = boxM(p, vec2(240.0, 60.0), vec2(540.0, 112.0), aa);
+  float rw = boxM(p, vec2(0.0, -30.0), vec2(3500.0, 30.0), aa);
+  float sh = boxM(p, vec2(-8.0, -35.0), vec2(3508.0, 35.0), aa);
+  float tw = boxM(p, vec2(-30.0, 66.0), vec2(3530.0, 74.0), aa);
+  float cn = max(boxM(p, vec2(36.0, 30.0), vec2(48.0, 66.0), aa), boxM(p, vec2(3452.0, 30.0), vec2(3464.0, 66.0), aa));
+  float ap = boxM(p, vec2(240.0, 74.0), vec2(640.0, 150.0), aa);
   float paved = max(max(sh, tw), max(cn, ap));
   alb = mix(asph * 1.25, conc, ap);
   alb = mix(alb, asph, rw);
   // tyre rubber near touchdown zones
-  float xp = min(p.x, 1300.0 - p.x);
+  float xp = min(p.x, 3500.0 - p.x);
   float rub = boxM(vec2(xp, abs(p.y)), vec2(90.0, 1.8), vec2(260.0, 4.2), aa * 2.0) * (0.4 + 0.6 * vn(p * vec2(0.8, 3.0)));
   alb *= 1.0 - 0.45 * rub * rw;
   // white markings
   vec3 white = vec3(0.62, 0.62, 0.60);
   float m = 0.0;
-  m = max(m, lineM(p.y, 0.45, aa) * step(30.0, p.x) * step(p.x, 1270.0) * step(mod(p.x - 30.0, 48.0), 28.0));
-  m = max(m, lineM(abs(p.y) - 21.0, 0.25, aa) * step(0.0, p.x) * step(p.x, 1300.0));
+  m = max(m, lineM(p.y, 0.45, aa) * step(30.0, p.x) * step(p.x, 3470.0) * step(mod(p.x - 30.0, 48.0), 28.0));
+  m = max(m, lineM(abs(p.y) - 28.5, 0.30, aa) * step(0.0, p.x) * step(p.x, 3500.0));
   float thr = step(6.0, xp) * step(xp, 36.0) * step(2.0, abs(p.y)) * step(abs(p.y), 18.0) * step(mod(abs(p.y), 3.0), 1.7);
   m = max(m, thr * rw);
   m = max(m, boxM(vec2(xp, abs(p.y)), vec2(300.0, 8.0), vec2(360.0, 11.5), aa));
@@ -1098,8 +1685,8 @@ float airfield(vec2 p, float aa, out vec3 alb){
   alb = mix(alb, white * (0.8 + 0.3 * nz), m * rw * 0.92);
   // yellow taxi lines
   vec3 yel = vec3(0.60, 0.42, 0.03);
-  float yl = lineM(p.y - 56.0, 0.18, aa) * step(-30.0, p.x) * step(p.x, 1330.0);
-  yl = max(yl, max(lineM(p.x - 40.0, 0.18, aa) * step(22.0, p.y) * step(p.y, 56.0), lineM(p.x - 1260.0, 0.18, aa) * step(22.0, p.y) * step(p.y, 56.0)));
+  float yl = lineM(p.y - 70.0, 0.20, aa) * step(-30.0, p.x) * step(p.x, 3530.0);
+  yl = max(yl, max(lineM(p.x - 42.0, 0.20, aa) * step(30.0, p.y) * step(p.y, 70.0), lineM(p.x - 3458.0, 0.20, aa) * step(30.0, p.y) * step(p.y, 70.0)));
   alb = mix(alb, yel, yl * (1.0 - ap) * 0.9);
   // concrete joints on apron
   vec2 jf = abs(fract(p / 20.0) - 0.5);
@@ -1168,7 +1755,7 @@ void main(){
   vec3 alb = mix(vec3(0.040, 0.078, 0.016), vec3(0.092, 0.140, 0.032), smoothstep(0.25, 0.75, n1)) * (0.70 + 0.6 * micro);
   alb = mix(alb, vec3(0.10, 0.11, 0.035), vn(wp.xz * 0.05) * 0.30);
   alb = mix(alb, vec3(0.15, 0.125, 0.055), smoothstep(0.60, 0.80, vn(wp.xz * 0.011 + 8.0)) * 0.7);
-  float ad = length(vec2(max(max(-wp.x, wp.x - 1300.0), 0.0), wp.z));
+  float ad = length(vec2(max(max(-wp.x, wp.x - 3500.0), 0.0), wp.z));
   float mow = 1.0 - smoothstep(120.0, 260.0, ad);
   float stripe = step(0.5, fract(wp.z / 18.0));
   alb = mix(alb, mix(vec3(0.060, 0.120, 0.020), vec3(0.075, 0.150, 0.026), stripe) * (0.85 + 0.3 * micro), mow);
@@ -1283,6 +1870,12 @@ void main(){
     vec2 wf = vec2(fract(hz / 3.0), fract(lp.y / 3.1));
     float win = step(0.30, wf.x) * step(wf.x, 0.70) * step(0.40, wf.y) * step(wf.y, 0.78);
     alb = mix(alb, vec3(0.012, 0.02, 0.03), win * 0.85); spec = mix(spec, 0.9, win);
+  }
+  if (spec > 0.062 && spec < 0.078 && abs(N.y) < 0.55 && u_int < 0.5) {   // airliner cabin windows
+    float wx = fract(lp.x / 0.53);
+    float row = step(0.30, lp.y) * step(lp.y, 0.66) + step(2.62, lp.y) * step(lp.y, 3.0);
+    float win = step(0.24, wx) * step(wx, 0.76) * row;
+    alb = mix(alb, vec3(0.010, 0.016, 0.024), win * 0.92); spec = mix(0.30, 0.9, win);
   }
   float ndl = max(dot(N, u_sun), 0.0);
   vec3 amb, dir;
@@ -1520,7 +2113,7 @@ static void drawTerrain() {
 
 // ---------------- GPU meshes, part transforms, flames, glass ----------------
 struct GMesh { GLuint vbo = 0, ibo = 0; int icount = 0; };
-static GMesh gBody, gGlass, gStabL, gStabR, gRudL, gRudR, gSpbk, gNose, gMainL, gMainR, gCockpit, gStick, gThrottle, gGearH, gPilot, gWorld, gHudGlass;
+static GMesh gBody, gGlass, gStabL, gStabR, gRudL, gRudR, gSpbk, gNose, gMainL, gMainR, gCockpit, gStick, gThrottle, gGearH, gPilot, gWorld, gHudGlass, gFuse;
 
 static void uploadMesh(const Mesh& M, GMesh& G) {
     std::vector<float> vb; vb.reserve(M.v.size() * 10);
@@ -1531,6 +2124,8 @@ static void uploadMesh(const Mesh& M, GMesh& G) {
     }
     std::vector<unsigned short> ib(M.idx.begin(), M.idx.end());
     G.icount = (int)ib.size();
+    if (G.vbo) glDeleteBuffers(1, &G.vbo);
+    if (G.ibo) glDeleteBuffers(1, &G.ibo);
     glGenBuffers(1, &G.vbo); glGenBuffers(1, &G.ibo);
     glBindBuffer(GL_ARRAY_BUFFER, G.vbo); glBufferData(GL_ARRAY_BUFFER, vb.size() * 4, vb.data(), GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, G.ibo); glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib.size() * 2, ib.data(), GL_STATIC_DRAW);
@@ -1555,7 +2150,13 @@ static M3 m3rz(double a) { double c = cos(a), s = sin(a); return M3{{c, -s, 0, s
 static float g_stickX = 0, g_stickY = 0;                  // displayed stick (roll +right, pitch +pull)
 static double g_spbkPos = 0, g_thrDisp = 0;
 
-static M3 stickRot() { double py = g_stickY > 0 ? g_stickY * 0.34 : g_stickY * 0.12; return m3mul(m3rx(g_stickX * 0.38), m3rz(py)); }
+static M3 stickRot() {
+    if (!AT->fighter) {
+        if (g_type == 1) return m3mul(m3rx(g_stickX * 0.30), m3rz(g_stickY * 0.22));          // A320 sidestick
+        return m3rx(g_stickX * 1.05);                                                          // Boeing control wheel (the column translation is in drawCockpitMoving)
+    }
+    double py = g_stickY > 0 ? g_stickY * 0.34 : g_stickY * 0.12; return m3mul(m3rx(g_stickX * 0.38), m3rz(py));
+}
 static void objBegin(int interior) {
     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthMask(GL_TRUE); glDisable(GL_BLEND);
     GLuint p = pObj.id;
@@ -1571,6 +2172,7 @@ static void drawPart(const GMesh& G, const M3& Ra, V3 hinge, const M3& Rp, V3 tr
     float g[9] = {(float)R.m[0], (float)R.m[3], (float)R.m[6], (float)R.m[1], (float)R.m[4], (float)R.m[7], (float)R.m[2], (float)R.m[5], (float)R.m[8]};
     glUniformMatrix3fv(UL(p, "u_rot"), 1, GL_FALSE, g);
     glUniform3f(UL(p, "u_off"), (float)o.x, (float)o.y, (float)o.z);
+    if (G.icount <= 0) return;
     glBindBuffer(GL_ARRAY_BUFFER, G.vbo); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, G.ibo);
     glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 40, (void*)0);
@@ -1593,11 +2195,37 @@ static void drawWorld() {
     glDisableVertexAttribArray(0); glDisableVertexAttribArray(1); glDisableVertexAttribArray(2);
 }
 // the aircraft exterior (also the part of the interior that is visible through the canopy in chase view)
+static M3 m3axis(V3 a, double ang) {                    // Rodrigues rotation about a unit axis
+    a = norm(a); double c = cos(ang), sn = sin(ang), t = 1 - c;
+    return M3{{t * a.x * a.x + c, t * a.x * a.y - sn * a.z, t * a.x * a.z + sn * a.y,
+               t * a.x * a.y + sn * a.z, t * a.y * a.y + c, t * a.y * a.z - sn * a.x,
+               t * a.x * a.z - sn * a.y, t * a.y * a.z + sn * a.x, t * a.z * a.z + c}};
+}
 static void drawAircraft(bool cockpitView) {
     M3 Ra = m3q(ac.q), I = m3id();
     V3 Z0{0, 0, 0};
-    drawPart(gBody, Ra, Z0, I, Z0);
     double el = ctl.elev, ai = ctl.ail;
+    if (!AT->fighter) {                                                  // ---- airliners
+        drawPart(gBody, Ra, Z0, I, Z0);
+        if (!cockpitView) drawPart(gFuse, Ra, Z0, I, Z0);
+        for (int i = 0; i < 2; i++) {
+            V3 ax = g_ag.elevAx[i]; if (ax.z < 0) ax = ax * -1.0;
+            drawPart(i ? gStabR : gStabL, Ra, g_ag.elevP[i], m3axis(ax, -el * g_ag.elevMax), Z0);
+        }
+        drawPart(gRudL, Ra, g_ag.rudP, m3axis(g_ag.rudAx, ctl.rud * g_ag.rudMax), Z0);
+        if (g_gearPos > 0.02) {
+            double u = 1.0 - g_gearPos;
+            drawPart(gNose, Ra, g_ag.nose, m3rz(u * 1.5), Z0);
+            drawPart(gMainL, Ra, g_ag.mainL, m3rx(-u * 1.4), Z0);
+            drawPart(gMainR, Ra, g_ag.mainR, m3rx(u * 1.4), Z0);
+            if (g_ag.body) {
+                drawPart(gSpbk, Ra, g_ag.bodyL, m3rx(-u * 1.4), Z0);
+                drawPart(gRudR, Ra, g_ag.bodyR, m3rx(u * 1.4), Z0);
+            }
+        }
+        return;
+    }
+    drawPart(gBody, Ra, Z0, I, Z0);
     drawPart(gStabL, Ra, V3{-6.4, -0.15, 0}, m3rz(-el * 0.35 + ai * 0.25), Z0);
     drawPart(gStabR, Ra, V3{-6.4, -0.15, 0}, m3rz(-el * 0.35 - ai * 0.25), Z0);
     drawPart(gRudL, Ra, V3{-6.91, 0, -1.92}, m3ry(ctl.rud * 0.45), Z0);
@@ -1642,7 +2270,7 @@ static void drawCockpitStatic() {
 static void drawCockpitMoving() {
     objBegin(1);
     M3 Ra = m3q(ac.q), I = m3id();
-    drawPart(gStick, Ra, PST, stickRot(), V3{0, 0, 0});
+    drawPart(gStick, Ra, PST, stickRot(), (!AT->fighter && g_type != 1) ? V3{-g_stickY * 0.07, 0, 0} : V3{0, 0, 0});
     drawPart(gThrottle, Ra, V3{0, 0, 0}, I, V3{g_thrDisp * THR_TRAVEL, 0, 0});
     drawPart(gGearH, Ra, V3{0, 0, 0}, I, V3{0, 0.05 * (1.0 - g_gearPos), 0});
 }
@@ -1831,7 +2459,7 @@ static void glInitAll() {
     uploadMesh(mRudL, gRudL); uploadMesh(mRudR, gRudR); uploadMesh(mSpbk, gSpbk); uploadMesh(mNoseGear, gNose);
     uploadMesh(mMainL, gMainL); uploadMesh(mMainR, gMainR); uploadMesh(mCockpit, gCockpit); uploadMesh(mStick, gStick);
     uploadMesh(mThrottle, gThrottle); uploadMesh(mGearHandle, gGearH); uploadMesh(mPilot, gPilot); uploadMesh(mWorld, gWorld);
-    uploadMesh(mHudGlass, gHudGlass);
+    uploadMesh(mHudGlass, gHudGlass); uploadMesh(mFuse, gFuse);
 }
 
 // ---------------- clouds (lit billboard puffs) ----------------
@@ -2053,9 +2681,10 @@ static void drawAttitude(float cx, float cy, float R, double pitch, double bank)
 
 // ---------------- input / state -----------------------------------------------
 struct Btn { float x, y, w, h; const char* label; };
-static Btn btns[12];
-static const char* BL[12] = {"VIEW", "ASSIST", "INV", "RESET", "AIR", "PAUSE", "GEAR", "FLAP", "SPBK", "MFD L", "MFD R", "HUD"};
-static bool g_assist = true, g_inv = false, g_declutter = false;
+static Btn btns[15];
+static const char* BL[15] = {"VIEW", "ASSIST", "INV", "RESET", "AIR", "PAUSE", "GEAR", "FLAP", "SPBK", "MFD L", "MFD R", "HUD", "PLANE", "AUTOPILOT", "REVERSE"};
+static bool g_assist = true, g_inv = false, g_declutter = false, g_rev = false;
+static void selectAircraft(int t);
 static int g_mfdL = 0, g_mfdR = 0;
 static double g_thr = 0, g_gearCmd = 1, g_flapCmd = 0, g_spCmd = 0;
 static double g_fps = 60;
@@ -2068,7 +2697,7 @@ static double agl() { return ac.p.y - terrainH(ac.p.x, ac.p.z) - 2.0; }   // hei
 static void layoutUI() {
     float u = (float)Hd / 100.f, bw = 10.5f * u, bh = 5.6f * u, gap = 0.9f * u;
     float x0 = (float)Wd - 3 * bw - 2 * gap - 1.2f * u;
-    for (int i = 0; i < 12; i++) { btns[i].x = x0 + (i % 3) * (bw + gap); btns[i].y = 1.2f * u + (i / 3) * (bh + gap); btns[i].w = bw; btns[i].h = bh; btns[i].label = BL[i]; }
+    for (int i = 0; i < 15; i++) { btns[i].x = x0 + (i % 3) * (bw + gap); btns[i].y = 1.2f * u + (i / 3) * (bh + gap); btns[i].w = bw; btns[i].h = bh; btns[i].label = BL[i]; }
 }
 struct Rf { float x, y, w, h; };
 static bool inR(const Rf& r, float px, float py) { return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h; }
@@ -2086,19 +2715,26 @@ static void doButton(int i) {
         case 1: g_assist = !g_assist; break;
         case 2: g_inv = !g_inv; break;
         case 3: resetSim(); g_thr = 0; g_gearCmd = 1; g_flapCmd = 0; g_spCmd = 0; g_spbkPos = 0; g_pitchHold = 0; camInit = false; break;
-        case 4: resetAir(); g_thr = 0.75; g_gearCmd = 0; g_flapCmd = 0; g_spCmd = 0; g_spbkPos = 0; g_pitchHold = 0.07; camInit = false; break;
+        case 4: resetAir(); g_thr = AT->fighter ? 0.75 : 0.30; g_gearCmd = 0; g_flapCmd = 0; g_spCmd = 0; g_spbkPos = 0; g_pitchHold = 0.07; camInit = false; break;
         case 5: paused = !paused; break;
         case 6: if (g_gearCmd > 0.5 && agl() < 5.0) break; g_gearCmd = 1.0 - g_gearCmd; break;
-        case 7: g_flapCmd = g_flapCmd > 0.5 ? 0.0 : 1.0; break;
+        case 7: { int n = AT->flapSteps; int k = (int)floor(g_flapCmd * n + 0.5); k = (k + 1) % (n + 1); g_flapCmd = (double)k / n; break; }
         case 8: g_spCmd = g_spCmd > 0.5 ? 0.0 : 1.0; break;
         case 9: g_mfdL = (g_mfdL + 1) % 2; break;
         case 10: g_mfdR = (g_mfdR + 1) % 2; break;
         case 11: g_declutter = !g_declutter; break;
+        case 12: selectAircraft((g_type + 1) % 4); break;
+        case 13: {                                                   // autopilot: holds the altitude, heading and speed at the moment of engagement
+            if (g_ap) { g_ap = false; break; }
+            if (g_assist && g_gMode && !crashed) { g_ap = true; g_apAlt = ac.p.y - BASE_Y; g_apSpd = len(ac.v); g_apHdgOK = false; }
+            break;
+        }
+        case 14: g_rev = !g_rev; break;
     }
 }
 static void onDown(SDL_FingerID id, float px, float py) {
     layoutUI(); float u = (float)Hd / 100.f;
-    for (int i = 0; i < 12; i++) { Rf r{btns[i].x, btns[i].y, btns[i].w, btns[i].h}; if (inR(r, px, py)) { doButton(i); return; } }
+    for (int i = 0; i < 15; i++) { Rf r{btns[i].x, btns[i].y, btns[i].w, btns[i].h}; if (inR(r, px, py)) { doButton(i); return; } }
     if (g_cockpit)
         for (int i = 0; i < nHot; i++) { float dx = px - hot[i].x, dy = py - hot[i].y; if (dx * dx + dy * dy < hot[i].r * hot[i].r) { doButton(hot[i].id); return; } }
     Fng* f = newF(id); if (!f) return;
@@ -2107,10 +2743,10 @@ static void onDown(SDL_FingerID id, float px, float py) {
     else if (inR(rRudL(), px, py)) f->role = 3;
     else if (inR(rRudR(), px, py)) f->role = 4;
     else if (inR(rBrake(), px, py)) f->role = 5;
-    else if (px > 0.45 * Wd && py > 28 * u) f->role = 1;
+    else if (px > 0.45 * Wd && py > 36 * u) f->role = 1;
     else f->role = 0;
 }
-static double curveIn(double x) { x = clampd(x, -1, 1); return x * (0.35 + 0.65 * fabs(x)); }
+static double curveIn(double x) { x = clampd(x, -1, 1); double e = AT->expo; return (1 - e) * x + e * x * x * x; }   // expo curve: fine control near the centre
 
 // ---------------- 2D helpers (stroked text, attitude ball) ----------------
 
@@ -2180,7 +2816,7 @@ static void drawMap(double cu, double cv, double w, double h, double rangeM) {
     auto toMap = [&](double X, double Z, double& mu, double& mv) { double dx = X - ac.p.x, dz = Z - ac.p.z; mu = (dx * rx + dz * rz) / s; mv = (dx * fx + dz * fz) / s; };
     // runway
     double a0, b0, a1, b1, a2, b2, a3, b3;
-    toMap(0, -22, a0, b0); toMap(1300, -22, a1, b1); toMap(1300, 22, a2, b2); toMap(0, 22, a3, b3);
+    toMap(0, -RWY_HW, a0, b0); toMap(RWY_LEN, -RWY_HW, a1, b1); toMap(RWY_LEN, RWY_HW, a2, b2); toMap(0, RWY_HW, a3, b3);
     float lw = g_ps * 0.0045f;
     SDL_Color wh = C(240, 240, 240);
     mapSeg(cu + a0, cv + b0, cu + a1, cv + b1, w, h, lw, wh); mapSeg(cu + a1, cv + b1, cu + a2, cv + b2, w, h, lw, wh);
@@ -2333,6 +2969,152 @@ static void drawPanel2D() {
     (void)th;
 }
 
+static void drawTape(double u0, double v0, double w, double h, double val, double perUnit, double step, double labStep, bool leftSide, SDL_Color c, SDL_Color bg) {
+    pRect(u0 - w / 2, v0 - h / 2, u0 + w / 2, v0 + h / 2, bg);
+    double span = h / perUnit;
+    double lo = val - span / 2, hi = val + span / 2;
+    for (double t = floor(lo / step) * step; t <= hi; t += step) {
+        double vy = v0 + (t - val) * perUnit;
+        if (vy < v0 - h / 2 + 0.004 || vy > v0 + h / 2 - 0.004) continue;
+        bool lab = fmod(fabs(t), labStep) < step * 0.5;
+        double x0 = leftSide ? u0 + w / 2 : u0 - w / 2, x1 = leftSide ? u0 + w / 2 - (lab ? 0.016 : 0.009) : u0 - w / 2 + (lab ? 0.016 : 0.009);
+        pLine(x0, vy, x1, vy, g_ps * 0.0014f, c);
+        if (lab) { char b[16]; snprintf(b, sizeof b, "%d", (int)round(t)); pText(b, u0 + (leftSide ? -0.004 : 0.004), vy - 0.004, 0.0105, c); }
+    }
+}
+static void drawPanelAirliner() {
+    nHot = 0;
+    float x0, y0, x1, y1;
+    if (!pp(0, 0.4, x0, y0) || !pp(0.1, 0.4, x1, y1)) return;
+    g_ps = hypotf(x1 - x0, y1 - y0) / 0.1f;
+    Q qi = qconj(ac.q);
+    V3 vb = qrot(qi, ac.v); double V = len(vb);
+    double kt = V * 1.944, altm = ac.p.y - BASE_Y - 2.0, altft = altm * 3.281, vsFpm = ac.v.y * 196.85;
+    SDL_Color gr = C(120, 255, 150), am = C(255, 190, 40), wh = C(235, 238, 240), red = C(255, 60, 50), dim = C(150, 160, 165), cy = C(90, 220, 255), mg = C(255, 110, 230);
+    V3 f3 = qrot(ac.q, V3{1, 0, 0});
+    int hdg = (int)(atan2(f3.z, f3.x) * 180 / PI); if (hdg < 0) hdg += 360;
+    // ---- PFD
+    {
+        double u = -0.16, v = 0.43, w = 0.215, h = 0.215;
+        pRect(u - w / 2, v - h / 2, u + w / 2, v + h / 2, C(5, 8, 12, 255));
+        float cx, cy2, ex, ey;
+        if (pp(u, v + 0.005, cx, cy2) && pp(u + 0.070, v + 0.005, ex, ey)) {
+            float R = hypotf(ex - cx, ey - cy2);
+            drawAttitude(cx, cy2, R, g_pitch, g_bank);
+        }
+        drawTape(u - 0.080, v + 0.005, 0.036, 0.150, kt, 0.0022, 10, 20, true, wh, C(18, 22, 28, 235));
+        drawTape(u + 0.080, v + 0.005, 0.040, 0.150, altft, 0.00034, 100, 500, false, wh, C(18, 22, 28, 235));
+        char b[32];
+        pRect(u - 0.105, v - 0.006, u - 0.062, v + 0.016, C(0, 0, 0, 255));
+        snprintf(b, sizeof b, "%d", (int)kt); pText(b, u - 0.083, v + 0.0, 0.016, gr);
+        pRect(u + 0.059, v - 0.006, u + 0.104, v + 0.016, C(0, 0, 0, 255));
+        snprintf(b, sizeof b, "%d", (int)fmax(altft, 0.0)); pText(b, u + 0.081, v + 0.0, 0.0145, gr);
+        snprintf(b, sizeof b, "VS %+d", (int)(vsFpm / 50) * 50); pText(b, u + 0.075, v - 0.088, 0.0105, vsFpm < -1800 ? red : cy);
+        snprintf(b, sizeof b, "HDG %03d", hdg); pText(b, u, v - h / 2 + 0.010, 0.0135, wh);
+        snprintf(b, sizeof b, "M%.2f", g_mach); pText(b, u - 0.075, v - 0.088, 0.0105, dim);
+        // flight-mode annunciator
+        pText(g_ap ? "A/P" : "MAN", u - 0.065, v + h / 2 - 0.011, 0.012, g_ap ? gr : am);
+        pText(g_ap ? "ALT HDG" : (g_assist ? "NORMAL LAW" : "DIRECT"), u + 0.015, v + h / 2 - 0.011, 0.010, g_ap ? gr : dim);
+        // speed references
+        double vref = AT->vApp * 1.944, vr = AT->vRot * 1.944;
+        double ref = (g_gearPos > 0.5 ? vref : vr);
+        (void)ref;
+        if (agl() < 25 && V < 30) { snprintf(b, sizeof b, "V1 %d  VR %d", (int)vr - 3, (int)vr); pText(b, u, v + h / 2 - 0.024, 0.0095, mg); }
+        else { snprintf(b, sizeof b, "VAPP %d", (int)vref); pText(b, u - 0.065, v + h / 2 - 0.024, 0.0095, mg); }
+        // g-load / radio altitude
+        if (agl() < 800) { snprintf(b, sizeof b, "RA %d", (int)(fmax(agl(), 0.0) * 3.281)); pText(b, u + 0.075, v + 0.052, 0.0105, agl() < 150 ? am : wh); }
+        pText("PFD", u - w / 2 + 0.016, v - h / 2 + 0.008, 0.009, dim);
+    }
+    // ---- ND (map) or engine page
+    {
+        double u = 0.115, v = 0.43, w = 0.215, h = 0.215;
+        if (g_mfdL == 0) {
+            drawMap(u, v, w, h, 15000);
+            char b[24]; snprintf(b, sizeof b, "HDG %03d", hdg); pText(b, u, v + h / 2 - 0.012, 0.014, gr);
+            snprintf(b, sizeof b, "GS %d", (int)kt); pText(b, u - w / 2 + 0.03, v - h / 2 + 0.012, 0.011, wh);
+        } else {
+            pRect(u - w / 2, v - h / 2, u + w / 2, v + h / 2, C(5, 8, 12, 255));
+            pText("TERRAIN", u, v + 0.02, 0.016, dim);
+            char b[48]; snprintf(b, sizeof b, "ALT %d FT  AGL %d", (int)fmax(altft, 0.0), (int)fmax(agl() * 3.281, 0.0)); pText(b, u, v - 0.02, 0.012, wh);
+        }
+        pText("ND", u - w / 2 + 0.014, v - h / 2 + 0.008, 0.009, dim);
+    }
+    // ---- engine / warning display
+    {
+        double u = 0.385, v = 0.53, w = 0.150, h = 0.150;
+        pRect(u - w / 2, v - h / 2, u + w / 2, v + h / 2, C(5, 8, 12, 255));
+        int n = AT->nEng;
+        for (int e = 0; e < n; e++) {
+            double eu = u - w * 0.38 + (n == 2 ? 0.17 + 0.36 * e : 0.08 + 0.28 * e) * w * 0.9 - 0.0;
+            double lvl = AT->thrIdle + (1 - AT->thrIdle) * ctl.thr;
+            double n1 = 20 + 80 * lvl;
+            double bh = 0.075;
+            pRect(eu - 0.009, v - 0.045, eu + 0.009, v - 0.045 + bh, C(30, 34, 40, 255));
+            pRect(eu - 0.009, v - 0.045, eu + 0.009, v - 0.045 + bh * clampd(n1 / 105.0, 0, 1), n1 > 96 ? am : gr);
+            char b[16]; snprintf(b, sizeof b, "%d", (int)n1); pText(b, eu, v - 0.058, 0.010, gr);
+        }
+        pText("N1 %", u, v + h / 2 - 0.010, 0.009, dim);
+        char b[40]; snprintf(b, sizeof b, "FOB %d KG", (int)g_fuel); pText(b, u, v - h / 2 + 0.008, 0.0095, g_fuel < 2000 ? red : gr);
+        if (g_rev) pText("REV", u, v + 0.045, 0.012, am);
+    }
+    // ---- system display
+    {
+        double u = 0.385, v = 0.33, w = 0.150, h = 0.150;
+        pRect(u - w / 2, v - h / 2, u + w / 2, v + h / 2, C(5, 8, 12, 255));
+        char b[48];
+        snprintf(b, sizeof b, "GEAR %s", g_gearPos > 0.98 ? "DOWN" : (g_gearPos < 0.02 ? "UP" : "TRANSIT")); pText(b, u, v + 0.052, 0.0105, g_gearPos > 0.98 ? gr : (g_gearPos < 0.02 ? wh : am));
+        const char* fl[4] = {"UP", "1", "2", "FULL"};
+        int fs = AT->flapSteps; int fk = (int)floor(ctl.flap * fs + 0.5); if (fk > 3) fk = 3;
+        snprintf(b, sizeof b, "FLAPS %s", fl[fs == 3 ? fk : (fk ? 3 : 0)]); pText(b, u, v + 0.030, 0.0105, ctl.flap > 0.05 ? gr : wh);
+        snprintf(b, sizeof b, "SPLR %s", ctl.spbrk > 0.5 ? "OUT" : "RET"); pText(b, u, v + 0.008, 0.0105, ctl.spbrk > 0.5 ? am : wh);
+        snprintf(b, sizeof b, "BRK %s", ctl.brake > 0.5 ? "ON" : "OFF"); pText(b, u, v - 0.014, 0.0105, ctl.brake > 0.5 ? am : wh);
+        snprintf(b, sizeof b, "THR %d%%", (int)(ctl.thr * 100)); pText(b, u, v - 0.036, 0.0105, wh);
+        snprintf(b, sizeof b, "WT %d T", (int)((AT->mass0 + g_fuel) / 1000)); pText(b, u, v - 0.058, 0.0095, dim);
+        pText("SYS", u, v - h / 2 + 0.008, 0.009, dim);
+    }
+    // ---- standby gauges
+    {
+        double u = -0.42, v = 0.55, R = 0.055;
+        dialScale(u, v, R, 225, -45, 400, 25, 4, 100, true, wh);
+        double a = (225 - 270 * clampd(kt, 0, 400) / 400.0) * PI / 180; pPolar(u, v, R, -0.15, 0.82, a, g_ps * 0.0030f, am);
+        pText("KT", u, v - R * 0.5, R * 0.24, dim);
+        u = -0.42; v = 0.40;
+        dialScale(u, v, R, 90, -270, 10, 0.2, 5, 1, true, wh);
+        double ft = fmax(altft, 0.0);
+        pPolar(u, v, R, -0.12, 0.84, (90 - 360 * fmod(ft / 1000.0, 10.0) / 10.0) * PI / 180, g_ps * 0.0026f, am);
+        pPolar(u, v, R, 0.0, 0.5, (90 - 360 * fmod(ft / 10000.0, 10.0) / 10.0) * PI / 180, g_ps * 0.0045f, wh);
+        pText("FT", u, v - R * 0.5, R * 0.22, dim);
+    }
+    // ---- annunciators
+    {
+        bool flash = ((int)(g_time * 3)) & 1;
+        double agl_ = agl();
+        bool stall = g_alphaDeg > AT->aLim * 57.3 && V > 20, lowfuel = g_fuel < 2500, pull = agl_ < 200 && ac.v.y < -12 && g_gearPos < 0.5, caut = stall || lowfuel || pull;
+        const char* L[9] = {"MSTR", "GEAR", "FLAP", "SPLR", "A/P", "FUEL", "STALL", "PULL", "BRK"};
+        SDL_Color col[9] = {am, gr, gr, am, gr, red, red, red, am};
+        bool st[9] = {caut && flash, g_gearPos > 0.98 || (g_gearPos > 0.02 && flash), ctl.flap > 0.05, ctl.spbrk > 0.5, g_ap, lowfuel && flash, stall, pull && flash, ctl.brake > 0.5};
+        if (g_gearPos > 0.02 && g_gearPos < 0.98) col[1] = red;
+        for (int i = 0; i < 9; i++) lamp(-0.50 + i * 0.125, 0.665, L[i], col[i], st[i]);
+    }
+    // ---- labels and tap targets (gear lever, flaps, spoilers, autopilot, reverse)
+    {
+        float hx, hy, rx_, ry_;
+        pText("GEAR", 0.385, 0.075, 0.0105, wh);
+        pRect(0.345, 0.185, 0.425, 0.192, g_gearPos > 0.98 ? C(40, 200, 70) : (g_gearPos < 0.02 ? C(50, 55, 60) : C(220, 60, 50)));
+        if (pp(0.385, 0.14, hx, hy) && pp(0.430, 0.14, rx_, ry_)) hot[nHot++] = Hot{hx, hy, hypotf(rx_ - hx, ry_ - hy), 6};
+        if (projB(V3{EYE.x + 0.78, EYE.y - 0.42, EYE.z + 0.60}, hx, hy)) {
+            pText("FLAP", 0, 0, 0.001, dim); hot[nHot++] = Hot{hx, hy, g_ps * 0.060f, 7};
+        }
+        if (projB(V3{EYE.x + 0.74, EYE.y - 0.44, EYE.z + 0.46}, hx, hy)) hot[nHot++] = Hot{hx, hy, g_ps * 0.060f, 8};
+        if (projB(V3{EYE.x + 0.86, EYE.y - 0.135, EYE.z + 0.62}, hx, hy)) {
+            hot[nHot++] = Hot{hx, hy, g_ps * 0.070f, 13};
+            pRect(0.0, 0.0, 0.0, 0.0, wh);
+        }
+        pText("FLAP", -0.02, 0.0, 0.001, dim);
+    }
+}
+
+
 // ================= HUD symbology (green, conformal, clipped to the combiner) =================
 static bool combinerRect(float& x0, float& y0, float& x1, float& y1) {
     V3 b0{5.17, 0.945, 0}, t0{5.06, 1.205, 0};
@@ -2458,8 +3240,8 @@ static void drawControls() {
         hCircle(fg[k].sx + dx, fg[k].sy + dy, 4.5f * u, C(255, 255, 255, 110));
     }
     layoutUI();
-    bool st[12] = {g_cockpit, g_assist, g_inv, false, false, paused, g_gearCmd > 0.5, g_flapCmd > 0.5, g_spCmd > 0.5, g_mfdL > 0, g_mfdR > 0, g_declutter};
-    for (int i = 0; i < 12; i++) {
+    bool st[15] = {g_cockpit, g_assist, g_inv, false, false, paused, g_gearCmd > 0.5, g_flapCmd > 0.5, g_spCmd > 0.5, g_mfdL > 0, g_mfdR > 0, g_declutter, false, g_ap, g_rev};
+    for (int i = 0; i < 15; i++) {
         Btn& b = btns[i];
         hRect(b.x, b.y, b.w, b.h, st[i] ? on : C(0, 0, 0, 100));
         hLine(b.x, b.y, b.x + b.w, b.y, 0.3f * u, line); hLine(b.x, b.y + b.h, b.x + b.w, b.y + b.h, 0.3f * u, line);
@@ -2485,9 +3267,9 @@ static void updateCamera(double dt) {
     }
     FOC = Hd * 0.95; g_shiftY = 0;
     V3 f = qrot(ac.q, V3{1, 0, 0}), r = qrot(ac.q, V3{0, 0, 1});
-    V3 want = ac.p - f * 34.0 + V3{0, 8.0, 0}, tgt = ac.p + f * 12.0;
+    V3 want = ac.p - f * AT->chaseD + V3{0, AT->chaseH, 0}, tgt = ac.p + f * (AT->chaseD * 0.35);
     if (!camInit) { camPosS = want; camLookS = tgt; camInit = true; }
-    camPosS = camPosS + (want - camPosS) * (1 - exp(-dt * 6.0));
+    camPosS = camPosS + (want - camPosS) * (1 - exp(-dt * 6.0));   // (airliner chase distance scales with the aircraft)
     camLookS = camLookS + (tgt - camLookS) * (1 - exp(-dt * 9.0));
     V3 p = camPosS; double gh = terrainH(p.x, p.z) + 3.0; if (p.y < gh) p.y = gh;
     cam.pos = p;
@@ -2499,16 +3281,48 @@ static void updateCamera(double dt) {
 }
 
 // ============================ GAME FRAME / MAIN ===================================
+static double g_pa = 0, g_pe = 0, g_pr = 0;
+static void buildAircraftMeshes(int t) {
+    Mesh* all[] = {&mBody, &mGlass, &mStabL, &mStabR, &mRudL, &mRudR, &mSpbk, &mNoseGear, &mMainL, &mMainR, &mCockpit, &mStick, &mThrottle, &mGearHandle, &mPilot, &mHudGlass, &mFuse};
+    for (Mesh* m : all) { m->v.clear(); m->idx.clear(); }
+    g_type = t; AT = &TYPES[t];
+    if (t == 0) {
+        EYE = V3{4.20, 1.02, 0.0}; PST = V3{4.78, -0.04, 0.0}; THR0 = V3{3.98, 0.0, 0.0}; THR_TRAVEL = 0.52; PAN_O = V3{4.90, 0.04, 0};
+        buildF15(); buildCockpit();
+    } else {
+        static const V3 EYES[3] = {V3{9.9, 0.45, -0.52}, V3{9.5, 0.42, -0.50}, V3{22.8, 4.05, -0.55}};
+        EYE = EYES[t - 1];
+        PAN_O = EYE + V3{0.70, -0.98, 0};
+        THR0 = V3{EYE.x + 0.55, 0, 0}; THR_TRAVEL = 0.22;
+        PST = (t == 1) ? EYE + V3{0.42, -0.62, -0.40} : EYE + V3{0.50, -0.68, 0.0};
+        buildAirliner(t - 1); buildCockpitAirliner(t - 1);
+    }
+}
+static void uploadAircraft() {
+    uploadMesh(mBody, gBody); uploadMesh(mGlass, gGlass); uploadMesh(mStabL, gStabL); uploadMesh(mStabR, gStabR);
+    uploadMesh(mRudL, gRudL); uploadMesh(mRudR, gRudR); uploadMesh(mSpbk, gSpbk); uploadMesh(mNoseGear, gNose);
+    uploadMesh(mMainL, gMainL); uploadMesh(mMainR, gMainR); uploadMesh(mCockpit, gCockpit); uploadMesh(mStick, gStick);
+    uploadMesh(mThrottle, gThrottle); uploadMesh(mGearHandle, gGearH); uploadMesh(mPilot, gPilot);
+    uploadMesh(mHudGlass, gHudGlass); uploadMesh(mFuse, gFuse);
+}
+static void selectAircraft(int t) {
+    buildAircraftMeshes(t);
+    uploadAircraft();
+    g_startX = t == 0 ? 0.0 : 60.0;
+    resetSim(); g_thr = 0; g_gearCmd = 1; g_flapCmd = 0; g_spCmd = 0; g_spbkPos = 0; g_pitchHold = 0; g_ap = false; g_rev = false;
+    g_stickX = g_stickY = 0; g_pa = g_pe = g_pr = 0; camInit = false;
+}
 static void gameInit() {
     SUN = norm(V3{0.35, 0.62, -0.55});
+    initTypes();
     findTowns();
-    buildF15(); buildCockpit(); buildWorld();
+    buildAircraftMeshes(0); buildWorld();
     cloudsInit(); resetSim();
     g_quality = QUALITY_START;
     glInitAll(); ringInit();
     hv.reserve(60000);
 }
-static double g_acc = 0;
+static double g_acc = 0, g_lastSpd = 0;
 static void gameFrame(double dt, int iw, int ih, const Uint8* ks, double nowSec) {
     Wd = iw; Hd = ih;
     float u = (float)Hd / 100.f;
@@ -2541,13 +3355,22 @@ static void gameFrame(double dt, int iw, int ih, const Uint8* ks, double nowSec)
     g_pitch = asin(clampd(fwd.y, -1, 1)); g_bank = atan2(-rgt.y, upv.y);
 
     // ---------- slow actuators (engine, gear, flaps, brake) at frame rate; flight surfaces run inside the physics loop ----------
-    double thrT = clampd(g_thr / 0.85, 0, 1), abT = g_thr > 0.88 ? 1.0 : 0.0;
-    ctl.thr += (thrT - ctl.thr) * (1 - exp(-dt / 0.6));
+    // autothrottle (airliners and fighter alike) holds the speed captured when AP was engaged
+    if (g_ap) {
+        double spdErr = g_apSpd - len(ac.v);
+        g_thr = clampd(g_thr + dt * (0.018 * spdErr - 0.05 * (len(ac.v) - g_lastSpd) / fmax(dt, 1e-3) * 0.2), 0.0, AT->hasAB ? 0.85 : 0.97);
+    }
+    g_lastSpd = len(ac.v);
+    double thrT = AT->hasAB ? clampd(g_thr / 0.85, 0, 1) : clampd(g_thr, 0, 1), abT = (AT->hasAB && g_thr > 0.88) ? 1.0 : 0.0;
+    ctl.thr += (thrT - ctl.thr) * (1 - exp(-dt / (thrT > ctl.thr ? AT->spoolUp : AT->spoolDn)));
     ctl.ab += (abT - ctl.ab) * (1 - exp(-dt / 0.45));
-    g_abFx = ctl.ab; ctl.brake = brk;
-    g_gearPos += clampd(g_gearCmd - g_gearPos, -dt / 5.0, dt / 5.0); ctl.gear = g_gearPos;
-    ctl.flap += clampd(g_flapCmd - ctl.flap, -dt / 2.5, dt / 2.5);
+    g_abFx = ctl.ab; ctl.brake = brk; ctl.rev = g_rev ? 1.0 : 0.0;
+    g_gearPos += clampd(g_gearCmd - g_gearPos, -dt / (AT->fighter ? 5.0 : 9.0), dt / (AT->fighter ? 5.0 : 9.0)); ctl.gear = g_gearPos;
+    ctl.flap += clampd(g_flapCmd - ctl.flap, -dt / 6.0, dt / 6.0);
     ctl.spbrk += clampd(g_spCmd - ctl.spbrk, -dt / 1.2, dt / 1.2); g_spbkPos = ctl.spbrk;
+    // pilot commands are smoothed so a finger twitch is not a step input
+    double fa = 1 - exp(-dt / AT->cmdTc);
+    g_pa += (rAil - g_pa) * fa; g_pe += (rEl - g_pe) * fa; g_pr += (rRud - g_pr) * (1 - exp(-dt / (AT->cmdTc * 1.5)));
     g_stickX += (float)((rAil - g_stickX) * (1 - exp(-dt * 18.0)));
     g_stickY += (float)((rEl - g_stickY) * (1 - exp(-dt * 18.0)));
     g_thrDisp += (g_thr - g_thrDisp) * (1 - exp(-dt * 20.0));
@@ -2558,8 +3381,8 @@ static void gameFrame(double dt, int iw, int ih, const Uint8* ks, double nowSec)
         g_acc += dt; int n = 0;
         while (g_acc >= H_STEP && n < 12) {
             double oEl, oAil, oRud;
-            flyByWire(rEl, rAil, rRud, g_assist, H_STEP, oEl, oAil, oRud);
-            const double kk = 1 - exp(-H_STEP * 16.0), rate = 3.5 * H_STEP;          // servo lag + hydraulic rate limit
+            flyByWire(g_pe, g_pa, g_pr, g_assist, H_STEP, oEl, oAil, oRud);
+            const double kk = 1 - exp(-H_STEP * (AT->fighter ? 16.0 : 9.0)), rate = (AT->fighter ? 3.5 : 1.4) * H_STEP;          // servo lag + hydraulic rate limit
             ctl.elev += clampd((oEl - ctl.elev) * kk, -rate, rate);
             ctl.ail += clampd((oAil - ctl.ail) * kk, -rate, rate);
             ctl.rud += clampd((oRud - ctl.rud) * kk, -rate, rate);
@@ -2576,20 +3399,21 @@ static void gameFrame(double dt, int iw, int ih, const Uint8* ks, double nowSec)
     glViewport(0, 0, sw, sh);
     glDepthMask(GL_TRUE); glClear(GL_DEPTH_BUFFER_BIT);
     updateCamera(dt); buildVP();
-    drawSky(); drawTerrain(); drawObjects(g_cockpit); drawClouds(); drawFlames();
+    drawSky(); drawTerrain(); drawObjects(g_cockpit); drawClouds(); if (AT->fighter) drawFlames();
     hv.clear();
     if (g_cockpit) {
         drawCockpitStatic();
-        drawPanel2D(); flushHUD();
+        if (AT->fighter) drawPanel2D(); else drawPanelAirliner();
+        flushHUD();
         drawCockpitMoving();
     }
     drawGlass(g_cockpit);
     SDL_Color wh = C(255, 255, 255);
     char buf[64];
-    if (g_cockpit) {
+    if (g_cockpit && AT->fighter) {
         float a, b, c, d;
         if (combinerRect(a, b, c, d)) { hv.clear(); drawHUDSym(a, b, c, d); flushHUD(true, a - 2, b - 2, c + 2, d + 2); }
-    } else {
+    } else if (!g_cockpit) {
         float fx, fy;
         if (Va > 3 && project(ac.p + ac.v * 80.0, fx, fy)) {
             SDL_Color gcol = C(110, 255, 140);
@@ -2612,7 +3436,8 @@ static void gameFrame(double dt, int iw, int ih, const Uint8* ks, double nowSec)
         snprintf(buf, sizeof buf, "MACH %.2f  G %.1f", g_mach, g_nz); hText(buf, 2 * u, 14 * u, 1.1f * u, wh);
     }
     snprintf(buf, sizeof buf, "FPS %d  Q%d", (int)g_fps, g_quality); hText(buf, 14 * u, 2 * u, 0.8f * u, C(200, 200, 200));
-    if (alpha > 0.42 && Va > 20 && agl() > 4 && (((int)(nowSec * 4)) & 1)) hText("STALL", (float)Wd * 0.5f, 22 * u, 2.6f * u, C(255, 70, 50), 1);
+    hText(AT->name, 14 * u, 5 * u, 0.8f * u, C(150, 220, 255));
+    if (alpha > AT->aLim - 0.02 && Va > 20 && agl() > 4 && (((int)(nowSec * 4)) & 1)) hText("STALL", (float)Wd * 0.5f, 22 * u, 2.6f * u, C(255, 70, 50), 1);
     if (crashed) {
         hText("CRASHED", (float)Wd * 0.5f, 36 * u, 4.0f * u, C(255, 70, 50), 1);
         hText("TAP RESET", (float)Wd * 0.5f, 54 * u, 2.2f * u, wh, 1);
@@ -2635,7 +3460,7 @@ int main(int argc, char* argv[]) {
     for (int attempt = 0; attempt < 2 && !glctx; attempt++) {
         if (attempt == 0 && MSAA > 0) { SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1); SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, MSAA); }
         else { SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0); SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0); }
-        win = SDL_CreateWindow("Skyforge F-15", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, dm.w, dm.h,
+        win = SDL_CreateWindow("Skyforge", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, dm.w, dm.h,
                                SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN);
         if (!win) continue;
         glctx = SDL_GL_CreateContext(win);

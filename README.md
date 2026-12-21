@@ -38,3 +38,10 @@ The game lowers quality by itself if it cannot hold the target frame rate.
 
 ## Build locally
 `tools/fetch_sdl.sh` downloads SDL2 into the project, then `gradle assembleRelease` (JDK 17, Android SDK + NDK).
+
+
+## v2: physics rework + airliners
+- Aircraft: F-15, Airbus A320, Boeing 737-800, Boeing 747-400 (PLANE button cycles them).
+- Per-aircraft data-driven flight model: dynamic-inversion fly-by-wire, input smoothing with expo curves,
+  oleo-strut landing gear computed from geometry, ground effect, engine spool, reverse thrust (REVERSE), autopilot (AUTOPILOT: holds altitude, heading and speed).
+- Longer 3.5 km runway with a clear approach.
