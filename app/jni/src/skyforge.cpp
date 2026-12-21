@@ -55,14 +55,14 @@
 // ---------------------- quality knobs (lower if slow) ----------------
 static const int    RING_COUNT = 7;      // terrain LOD rings
 static const int    RING_HALF  = 48;     // cells per ring = 2*HALF per side
-static const double RING_CS0   = 6.0;    // finest cell size (m)
+static const double RING_CS0   = 4.0;    // finest cell size (m)
 static const double RING_MUL   = 2.0;    // each ring is 2x coarser (reach ~18 km)
 static const int    FUS_RING   = 56;     // fuselage smoothness
 static const int    WING_AF    = 18;     // airfoil points per surface
 static const int    WING_SPAN  = 20;     // stations along a wing
 static const int    CLOUD_COUNT= 44;
 static const int    MSAA       = 0;      // window MSAA (0 = off: the render-scale pass already does FXAA)
-static const double RENDER_SCALE = 0.75;   // 3D resolution relative to the screen (auto-lowered if the frame rate drops)
+static const double RENDER_SCALE = 0.85;   // 3D resolution relative to the screen (auto-lowered if the frame rate drops)
 static const double TARGET_FPS = 60.0;   // frame limiter (display may be 120/144 Hz)
 static const int    QUALITY_START = 0;   // 0 = full, 1 = no cloud shadows + lighter trees + lower res, 2 = no trees (auto-drops if < 60 fps)
 // ---------------------------------------------------------------------
@@ -245,7 +245,7 @@ static void initTypes() {
     f.nSkid = 14; for (int i = 0; i < 14; i++) f.skid[i] = SK[i];
     f.qMax = 0.60; f.pMax = 3.4; f.nzMax = 9.0; f.nzMin = -3.0; f.aLim = 0.46; f.Kq = 7.0; f.Kp = 9.0; f.bankLvl = 0.52; f.bankMax = 9; f.vCtl = 45; f.vG = 75;
     f.expo = 0.60; f.cmdTc = 0.06; f.vRot = 82; f.vApp = 75; f.vCruise = 250; f.flapSteps = 1; f.hasAB = true;
-    f.chaseD = 24; f.chaseH = 6; f.wingY = 1.5;
+    f.chaseD = 13; f.chaseH = 3.5; f.wingY = 1.5;
 
     // ---------------- Airbus A320 (CFM56-5B, loaded about 62 t) ----------------
     AcType& a = TYPES[1];
@@ -266,7 +266,7 @@ static void initTypes() {
     a.nSkid = 12; for (int i = 0; i < 12; i++) a.skid[i] = SA[i];
     a.qMax = 0.10; a.pMax = 0.26; a.nzMax = 2.5; a.nzMin = -1.0; a.aLim = 0.24; a.Kq = 2.6; a.Kp = 3.2; a.bankLvl = 0.58; a.bankMax = 1.17; a.vCtl = 55; a.vG = 85;
     a.expo = 0.40; a.cmdTc = 0.25; a.vRot = 72; a.vApp = 70; a.vCruise = 230; a.flapSteps = 3; a.hasAB = false;
-    a.chaseD = 70; a.chaseH = 14; a.wingY = 2.0;
+    a.chaseD = 45; a.chaseH = 9; a.wingY = 2.0;
 
     // ---------------- Boeing 737-800 (CFM56-7B, loaded about 62 t) ----------------
     AcType& e = TYPES[2];
@@ -276,7 +276,7 @@ static void initTypes() {
     e.T0 = 121000; e.CLa = 4.9; e.aStall = 0.28; e.CLflap = 1.0; e.CD0 = 0.0235; e.kInd = 0.042; e.mcrit = 0.79;
     e.gear[0] = {11.2, -3.5, 0}; e.gear[1] = {-1.0, -3.5, -3.5}; e.gear[2] = {-1.0, -3.5, 3.5};
     e.elevEff = 1.0; e.cmA = -0.85;
-    e.qMax = 0.11; e.pMax = 0.30; e.vRot = 74; e.vApp = 72; e.vCruise = 232; e.chaseD = 68;
+    e.qMax = 0.11; e.pMax = 0.30; e.vRot = 74; e.vApp = 72; e.vCruise = 232; e.chaseD = 44;
     e.nSkid = 12; { static const V3 SB[12] = {{13.8, -0.8, 0}, {2.4, -2.2, -1.2}, {2.4, -2.2, 1.2}, {-12.0, -2.1, 0}, {-19.8, -0.3, 0}, {-22.6, 0.4, 0},
                     {2.0, -2.9, -5.7}, {2.0, -2.9, 5.7}, {-2.8, 0.9, -17.9}, {-2.8, 0.9, 17.9}, {0.5, 2.2, -8}, {0.5, 2.2, 8}};
                     for (int i = 0; i < 12; i++) e.skid[i] = SB[i]; }
@@ -301,7 +301,7 @@ static void initTypes() {
     j.nSkid = 14; for (int i = 0; i < 14; i++) j.skid[i] = SJ[i];
     j.qMax = 0.075; j.pMax = 0.20; j.nzMax = 2.5; j.nzMin = -1.0; j.aLim = 0.22; j.Kq = 2.0; j.Kp = 2.4; j.bankLvl = 0.58; j.bankMax = 1.17; j.vCtl = 65; j.vG = 90;
     j.expo = 0.45; j.cmdTc = 0.35; j.vRot = 84; j.vApp = 78; j.vCruise = 250; j.flapSteps = 3; j.hasAB = false;
-    j.chaseD = 120; j.chaseH = 22; j.wingY = 3.0;
+    j.chaseD = 75; j.chaseH = 14; j.wingY = 3.0;
     for (int i = 0; i < 4; i++) deriveGear(TYPES[i]);
 }
 
@@ -3252,6 +3252,7 @@ static void drawControls() {
 
 // ============================ CAMERA =================================
 static V3 camPosS{-15, 5, 0}, camLookS{0, 0, 0};
+static double g_orbYaw = 0, g_orbPit = 0, g_orbIdle = 99;   // swipe-to-orbit offsets for the chase camera
 static const double COCK_PITCH = 11.0 * PI / 180.0, COCK_FOC = 0.66, COCK_SHIFT = 0.12;
 static void updateCamera(double dt) {
     M3 Ra = m3q(ac.q);
@@ -3267,9 +3268,14 @@ static void updateCamera(double dt) {
     }
     FOC = Hd * 0.95; g_shiftY = 0;
     V3 f = qrot(ac.q, V3{1, 0, 0}), r = qrot(ac.q, V3{0, 0, 1});
-    V3 want = ac.p - f * AT->chaseD + V3{0, AT->chaseH, 0}, tgt = ac.p + f * (AT->chaseD * 0.35);
+    g_orbIdle += dt;
+    if (g_orbIdle > 3.0) { double k = exp(-dt * 2.0); g_orbYaw *= k; g_orbPit *= k; }     // drift back behind the aircraft after a pause
+    double Dd = AT->chaseD, Hh = AT->chaseH, dist = sqrt(Dd * Dd + Hh * Hh), pit0 = atan2(Hh, Dd);
+    double yaw0 = atan2(-f.z, -f.x), yw = yaw0 + g_orbYaw, pt = clampd(pit0 + g_orbPit, -1.2, 1.45);
+    V3 want = ac.p + V3{cos(pt) * cos(yw), sin(pt), cos(pt) * sin(yw)} * dist;
+    V3 tgt = ac.p + f * (Dd * 0.35 * clampd(1.0 - fabs(g_orbYaw) / 1.2, 0.0, 1.0));
     if (!camInit) { camPosS = want; camLookS = tgt; camInit = true; }
-    camPosS = camPosS + (want - camPosS) * (1 - exp(-dt * 6.0));   // (airliner chase distance scales with the aircraft)
+    camPosS = camPosS + (want - camPosS) * (1 - exp(-dt * (g_orbIdle < 0.5 ? 14.0 : 6.0)));   // (airliner chase distance scales with the aircraft)
     camLookS = camLookS + (tgt - camLookS) * (1 - exp(-dt * 9.0));
     V3 p = camPosS; double gh = terrainH(p.x, p.z) + 3.0; if (p.y < gh) p.y = gh;
     cam.pos = p;
@@ -3435,8 +3441,8 @@ static void gameFrame(double dt, int iw, int ih, const Uint8* ks, double nowSec)
         snprintf(buf, sizeof buf, "ALT %d FT", (int)fmax(0.0, (ac.p.y - BASE_Y - 2.0) * 3.281)); hText(buf, 2 * u, 8 * u, 1.1f * u, wh);
         snprintf(buf, sizeof buf, "MACH %.2f  G %.1f", g_mach, g_nz); hText(buf, 2 * u, 14 * u, 1.1f * u, wh);
     }
-    snprintf(buf, sizeof buf, "FPS %d  Q%d", (int)g_fps, g_quality); hText(buf, 14 * u, 2 * u, 0.8f * u, C(200, 200, 200));
-    hText(AT->name, 14 * u, 5 * u, 0.8f * u, C(150, 220, 255));
+    snprintf(buf, sizeof buf, "FPS %d  Q%d", (int)g_fps, g_quality); hText(buf, (float)Wd * 0.5f, 1.2f * u, 0.8f * u, C(200, 200, 200), 1);
+    hText(AT->name, (float)Wd * 0.5f, 4.2f * u, 0.8f * u, C(150, 220, 255), 1);
     if (alpha > AT->aLim - 0.02 && Va > 20 && agl() > 4 && (((int)(nowSec * 4)) & 1)) hText("STALL", (float)Wd * 0.5f, 22 * u, 2.6f * u, C(255, 70, 50), 1);
     if (crashed) {
         hText("CRASHED", (float)Wd * 0.5f, 36 * u, 4.0f * u, C(255, 70, 50), 1);
@@ -3491,7 +3497,11 @@ int main(int argc, char* argv[]) {
             } else if (e.type == SDL_FINGERDOWN) onDown(e.tfinger.fingerId, (float)(e.tfinger.x * Wd), (float)(e.tfinger.y * Hd));
             else if (e.type == SDL_FINGERMOTION) {
                 Fng* f = findF(e.tfinger.fingerId);
-                if (f) { f->x = (float)(e.tfinger.x * Wd); f->y = (float)(e.tfinger.y * Hd); if (f->role == 2) setThr(f->y); }
+                if (f) {
+                    float nx = (float)(e.tfinger.x * Wd), ny = (float)(e.tfinger.y * Hd);
+                    if (f->role == 0 && !g_cockpit) { g_orbYaw -= (nx - f->x) * 0.006 * 100.0 / Hd; g_orbPit += (ny - f->y) * 0.006 * 100.0 / Hd; g_orbPit = clampd(g_orbPit, -1.5, 1.5); g_orbIdle = 0; }
+                    f->x = nx; f->y = ny; if (f->role == 2) setThr(f->y);
+                }
             } else if (e.type == SDL_FINGERUP) { Fng* f = findF(e.tfinger.fingerId); if (f) f->used = false; }
         }
         Uint64 now = SDL_GetPerformanceCounter();
