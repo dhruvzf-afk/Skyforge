@@ -520,13 +520,13 @@ static bool checkCrash() {
     if (ctl.gear > 0.85) {                              // gear bottomed far past its stroke = structural failure
         for (int i = 0; i < T.nGear; i++) {
             V3 pw = ac.p + qrot(ac.q, T.gear[i]);
-            if (terrainH(pw.x, pw.z) - pw.y > T.gStroke * 1.25) return true;
+            if (terrainH(pw.x, pw.z) - pw.y > T.gStroke * 1.7) return true;
         }
     }
-    if (speed > 15.0) {                                 // fast body contact
+    if (speed > 15.0) {                                 // body contact: a belly landing / scrape is survivable unless it is a hard, steep impact
         for (int i = 0; i < T.nSkid; i++) {
             V3 pw = ac.p + qrot(ac.q, T.skid[i]);
-            if (terrainH(pw.x, pw.z) - pw.y > 0.12) return true;
+            if (terrainH(pw.x, pw.z) - pw.y > 0.12 && (ac.v.y < -6.0 || terrainH(pw.x, pw.z) - pw.y > 0.9)) return true;
         }
     }
     return false;
@@ -599,6 +599,14 @@ static void flyByWire(double sEl, double sAil, double sRud, bool assist, double 
         if (g_ap && g_gMode) {                                              // altitude hold: fly the vertical speed that closes the error
             double vsC = clampd(0.10 * (g_apAlt - alt), -8.0, 8.0);
             g_pitchHold = asin(clampd(vsC / Vq, -0.15, 0.15));
+        }
+        if (g_gMode && g_gearPos > 0.5 && aglv < (T.fighter ? 16.0 : 22.0) && V < T.vApp * 1.6) {          // landing assist: round out to a gentle sink rate
+            double sinkT = 0.55 + 0.22 * fmax(aglv, 0.0);
+            g_pitchHold = fmax(g_pitchHold, -asin(clampd(sinkT / Vq, 0, 0.3)));
+        }
+        if (!g_gMode) {
+            if (g_onGround) g_pitchHold = pitch;
+            else g_pitchHold = clampd(g_pitchHold, 0.05, 0.2);                                       // just above the runway: hold a slight nose-up attitude
         }
         double err = clampd(g_pitchHold - (g_gMode ? gam : pitch), -0.35, 0.35);
         if (g_gMode) g_trimI = clampd(g_trimI + 0.6 * err * dt, -0.35, 0.35);
@@ -802,12 +810,12 @@ static void buildF15() {
         {1.40, 1.150, 0.950, 0.00, 0, 2.7}, {0.30, 1.350, 0.930, 0.00, 0, 2.8}, {-1.0, 1.560, 0.900, -0.02, 0, 2.9},
         {-2.6, 1.700, 0.850, -0.04, 0, 3.0}, {-4.5, 1.730, 0.780, -0.06, 0, 3.0}, {-6.4, 1.670, 0.700, -0.08, 0, 3.0},
         {-8.0, 1.500, 0.580, -0.10, 0, 3.0}, {-8.8, 1.280, 0.500, -0.10, 0, 3.0}};
-    b0 = loftSec(M, fs, 56);
-    int nF = (int)fs.size() * 56;
+    b0 = loftSec(M, fs, 80);
+    int nF = (int)fs.size() * 80;
     setCol(M, b0, nF, PR, PG, PB, 0.30f);
     for (size_t j = 0; j < fs.size(); j++)
-        for (int k = 0; k < 56; k++) {
-            MV& m = M.v[b0 + j * 56 + k];
+        for (int k = 0; k < 80; k++) {
+            MV& m = M.v[b0 + j * 80 + k];
             if (fs[j].x > 7.0) { m.r = 0.20f; m.g = 0.21f; m.b = 0.22f; m.sp = 0.55f; }            // radome (dark gray)
             if (fs[j].x < -8.5) { m.r = 0.12f; m.g = 0.11f; m.b = 0.10f; m.sp = 0.3f; }
         }
@@ -1615,9 +1623,11 @@ vec3 tonemap(vec3 x){ x *= 0.85; vec3 a = x * (2.51 * x + 0.03); vec3 b = x * (2
 vec3 applyFog(vec3 col, vec3 rel){
   float dist = length(rel); vec3 d = rel / max(dist, 0.001);
   float alt = max(u_cam.y + rel.y * 0.5, 0.0);
-  float dens = 0.00012 * exp(-alt / 2500.0);
+  float dens = 0.00011 * exp(-alt / 2500.0) + 0.00005 * exp(-alt / 320.0);      // haze + low valley mist
   float f = 1.0 - exp(-dist * dens);
   vec3 fc = skyBase(normalize(vec3(d.x, 0.02 + max(d.y, 0.0) * 0.25, d.z)));
+  float sd = max(dot(d, u_sun), 0.0);
+  fc += vec3(1.0, 0.78, 0.5) * (pow(sd, 5.0) * 0.20 + pow(sd, 24.0) * 0.35);       // forward-scattered sunlight in the air
   return col * (1.0 - f) + fc * f;
 }
 )GLSL";
@@ -1860,6 +1870,18 @@ void main(){
     float cm2 = vn(vec2(lp.x * 1.3, lp.z * 1.7 + lp.y));
     vec3 pc = mix(vec3(0.60, 0.645, 0.69), vec3(0.405, 0.445, 0.50), smoothstep(0.46, 0.54, cm + (cm2 - 0.5) * 0.05));
     alb = mix(alb, pow(pc, vec3(2.2)), paint);
+    // weathering: sooty exhaust area, airflow streaks, panel dirt, fin tail band
+    float soot = smoothstep(-5.5, -9.5, lp.x) * (0.55 + 0.45 * vn(lp.xz * 2.5 + lp.y));
+    alb *= 1.0 - 0.55 * soot * paint;
+    float stk = vn(vec2(lp.x * 0.55, lp.z * 11.0 + lp.y * 7.0));
+    alb *= 1.0 - 0.14 * smoothstep(0.55, 0.9, stk) * paint;
+    float riv = step(0.93, fract(lp.x * 4.0)) * step(0.4, vn(vec2(lp.x * 3.0, lp.z * 3.0 + lp.y * 3.0)));
+    alb *= 1.0 - 0.10 * riv * paint;
+    if (abs(lp.z) > 1.7 && lp.y > 1.2 && lp.x < -3.2 && lp.x > -8.0) {
+      float band = step(2.55, lp.y) * step(lp.y, 2.95);
+      float chk = step(0.5, fract(lp.x * 1.25)) ;
+      alb = mix(alb, mix(vec3(0.01, 0.015, 0.04), vec3(0.55, 0.5, 0.45), chk), band * 0.9);
+    }
   }
   if (u_int > 0.5) alb = pow(clamp(v_c.rgb * 2.7 + 0.07, 0.0, 1.0), vec3(2.2));
   float pl = max(1.0 - smoothstep(0.0, 0.010, abs(fract(lp.x * 1.6) - 0.5) - 0.49 + 0.01), 1.0 - smoothstep(0.0, 0.010, abs(fract(lp.z * 1.1 + lp.y * 0.7) - 0.5) - 0.49 + 0.01));
@@ -1878,9 +1900,10 @@ void main(){
     alb = mix(alb, vec3(0.010, 0.016, 0.024), win * 0.92); spec = mix(0.30, 0.9, win);
   }
   float ndl = max(dot(N, u_sun), 0.0);
+  float wrp = clamp((dot(N, u_sun) + 0.3) / 1.3, 0.0, 1.0);
   vec3 amb, dir;
   if (u_int > 0.5) { amb = vec3(0.50, 0.54, 0.62) * (0.55 + 0.45 * N.y); dir = SUNC * ndl * 0.55; }
-  else { amb = mix(vec3(0.06, 0.055, 0.045), vec3(0.17, 0.24, 0.40), N.y * 0.5 + 0.5); dir = SUNC * ndl; }
+  else { float ao = 0.62 + 0.38 * clamp(N.y * 0.5 + 0.5, 0.0, 1.0); amb = mix(vec3(0.10, 0.09, 0.07), vec3(0.20, 0.27, 0.44), N.y * 0.5 + 0.5) * ao; dir = SUNC * (ndl * 0.8 + wrp * wrp * 0.2) * vec3(1.0, 0.97, 0.92); }
   vec3 H = normalize(u_sun + V);
   float gloss = mix(24.0, 220.0, spec);
   float sp = pow(max(dot(N, H), 0.0), gloss) * spec * (gloss + 8.0) / 25.0 * ndl;
@@ -1888,8 +1911,14 @@ void main(){
   float fr = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
   vec3 env = mix(vec3(0.10, 0.13, 0.08), skyBase(R), smoothstep(-0.1, 0.1, R.y));
   if (u_int > 0.5) env = mix(vec3(0.05, 0.055, 0.06), skyBase(R) * 0.6, smoothstep(0.0, 0.3, R.y));
+  sp += paint * pow(max(dot(N, H), 0.0), 380.0) * 1.2 * ndl;                       // clear-coat glint on the painted skin
   vec3 col = alb * (dir + amb) + SUNC * sp * (u_int > 0.5 ? 0.25 : 1.0) + env * fr * (0.15 + spec * 1.3);
-  if (u_int < 0.5) col = applyFog(col, v_rel);
+  if (u_int < 0.5) {
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    float back = clamp(-dot(V, u_sun) * 0.5 + 0.5, 0.0, 1.0);
+    col += (skyBase(reflect(-V, N)) * 0.6 + SUNC * 0.12) * rim * (0.25 + 0.75 * back) * 0.25;   // rim light
+    col = applyFog(col, v_rel);
+  }
   gl_FragColor = vec4(tonemap(col), 1.0);
 }
 )GLSL";
@@ -1920,6 +1949,7 @@ void main(){
   vec3 c = mix(vec3(0.09, 0.11, 0.17), vec3(1.7, 1.58, 1.38), pow(lit, 2.4));
   float sd = max(dot(normalize(v_rel), u_sun), 0.0);
   c += vec3(1.0, 0.9, 0.7) * pow(sd, 10.0) * 0.18 * (1.0 - r);
+  c += vec3(2.4, 2.1, 1.6) * pow(sd, 7.0) * smoothstep(0.35, 1.0, r) * (0.3 + nz) * 0.5;   // silver lining
   c = applyFog(c, v_rel);
   gl_FragColor = vec4(tonemap(c), a * v_p.z * 0.5);
 }
@@ -2366,7 +2396,7 @@ static bool g_fboOK = true;
 static const char* VS_BLIT = "attribute vec2 a_p; varying vec2 v_uv; void main(){ v_uv = a_p * 0.5 + 0.5; gl_Position = vec4(a_p, 0.0, 1.0); }\n";
 static const char* FS_BLIT =
     "precision mediump float;\n"
-    "uniform sampler2D u_t; uniform vec2 u_px; varying vec2 v_uv;\n"
+    "uniform sampler2D u_t; uniform vec2 u_px; uniform vec3 u_sr; varying vec2 v_uv;\n"
     "vec3 T(vec2 p){ return texture2D(u_t, p).rgb; }\n"
     "float L(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
     "void main(){\n"
@@ -2384,7 +2414,14 @@ static const char* FS_BLIT =
     "  vec3 c = (lb < lmin || lb > lmax) ? a : b;\n"
     "  vec3 blur = (nw + ne + sw + se) * 0.25;\n"
     "  c = clamp(c + (m - blur) * 0.30, 0.0, 1.0);\n"          // mild sharpen to hide the upscale softness
-    "  gl_FragColor = vec4(c, 1.0);\n"
+    "  if (u_sr.z > 0.01) {\n"                                                   // crepuscular rays: radial blur of the bright sky/clouds toward the sun
+    "    vec2 d = (u_sr.xy - v_uv) * 0.085; float j = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);\n"
+    "    vec2 p = v_uv + d * j; vec3 acc = vec3(0.0); float w = 1.0;\n"
+    "    for (int i = 0; i < 10; i++) { p += d; vec3 sm = T(p); acc += sm * smoothstep(0.78, 1.0, L(sm)) * w; w *= 0.90; }\n"
+    "    float fall = clamp(1.0 - length(u_sr.xy - v_uv) * 0.8, 0.0, 1.0);\n"
+    "    c += acc * vec3(1.0, 0.9, 0.72) * 0.055 * u_sr.z * fall;\n"
+    "  }\n"
+    "  gl_FragColor = vec4(min(c, 1.0), 1.0);\n"
     "}\n";
 static void fboFree() {
     if (g_fbo) glDeleteFramebuffers(1, &g_fbo);
@@ -2433,6 +2470,11 @@ static void fboEnd(int iw, int ih) {
     glUseProgram(pBlit);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g_fbTex);
     glUniform1i(UL(pBlit, "u_t"), 0); glUniform2f(UL(pBlit, "u_px"), 1.0f / g_fbW, 1.0f / g_fbH);
+    { float sx, sy, st = 0; V3 sp = cam.pos + SUN * 20000.0; V3 dd = sp - cam.pos; double z = dot(dd, cam.F);
+      if (z > 1.0 && g_quality < 2) { sx = (float)(0.5 + FOC * dot(dd, cam.R) / z / Wd); sy = (float)(0.5 + (FOC * dot(dd, cam.U) / z + 0.5 * Hd * g_shiftY) / Hd); st = 1.0f; }
+      else { sx = sy = 0.5f; }
+      if (g_cockpit) st *= 0.6f;
+      glUniform3f(UL(pBlit, "u_sr"), sx, sy, st); }
     glBindBuffer(GL_ARRAY_BUFFER, vboQuad);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
