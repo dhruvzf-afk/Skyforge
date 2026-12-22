@@ -62,7 +62,7 @@ static const int    WING_AF    = 18;     // airfoil points per surface
 static const int    WING_SPAN  = 20;     // stations along a wing
 static const int    CLOUD_COUNT= 44;
 static const int    MSAA       = 0;      // window MSAA (0 = off: the render-scale pass already does FXAA)
-static const double RENDER_SCALE = 0.85;   // 3D resolution relative to the screen (auto-lowered if the frame rate drops)
+static const double RENDER_SCALE = 0.90;   // 3D resolution relative to the screen (auto-lowered if the frame rate drops)
 static const double TARGET_FPS = 60.0;   // frame limiter (display may be 120/144 Hz)
 static const int    QUALITY_START = 0;   // 0 = full, 1 = no cloud shadows + lighter trees + lower res, 2 = no trees (auto-drops if < 60 fps)
 // ---------------------------------------------------------------------
@@ -1762,6 +1762,9 @@ void main(){
   float n1 = fbm(wp.xz * 0.0035 + vec2(3.1, 7.7));
   float n2 = vn(wp.xz * 0.0018 + vec2(5.0, 9.0));
   float micro = vn(wp.xz * 1.1) * 0.55 + vn(wp.xz * 4.3) * 0.45;
+  float nearD = 1.0 - smoothstep(30.0, 450.0, dist);
+  float fine = vn(wp.xz * 13.0) * 0.5 + vn(wp.xz * 41.0) * 0.3 + vn(wp.xz * 120.0) * 0.2;      // grass-scale detail close up
+  micro = mix(micro, micro * (0.55 + 0.9 * fine), nearD);
   vec3 alb = mix(vec3(0.040, 0.078, 0.016), vec3(0.092, 0.140, 0.032), smoothstep(0.25, 0.75, n1)) * (0.70 + 0.6 * micro);
   alb = mix(alb, vec3(0.10, 0.11, 0.035), vn(wp.xz * 0.05) * 0.30);
   alb = mix(alb, vec3(0.15, 0.125, 0.055), smoothstep(0.60, 0.80, vn(wp.xz * 0.011 + 8.0)) * 0.7);
@@ -2414,10 +2417,10 @@ static const char* FS_BLIT =
     "  vec3 c = (lb < lmin || lb > lmax) ? a : b;\n"
     "  vec3 blur = (nw + ne + sw + se) * 0.25;\n"
     "  c = clamp(c + (m - blur) * 0.30, 0.0, 1.0);\n"          // mild sharpen to hide the upscale softness
-    "  if (u_sr.z > 0.01) {\n"                                                   // crepuscular rays: radial blur of the bright sky/clouds toward the sun
-    "    vec2 d = (u_sr.xy - v_uv) * 0.085; float j = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);\n"
+    "  if (u_sr.z > 0.01 && length(u_sr.xy - v_uv) < 0.9) {\n"                                                   // crepuscular rays: radial blur of the bright sky/clouds toward the sun
+    "    vec2 d = (u_sr.xy - v_uv) * 0.14; float j = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);\n"
     "    vec2 p = v_uv + d * j; vec3 acc = vec3(0.0); float w = 1.0;\n"
-    "    for (int i = 0; i < 10; i++) { p += d; vec3 sm = T(p); acc += sm * smoothstep(0.78, 1.0, L(sm)) * w; w *= 0.90; }\n"
+    "    for (int i = 0; i < 6; i++) { p += d; vec3 sm = T(p); acc += sm * smoothstep(0.78, 1.0, L(sm)) * w; w *= 0.90; }\n"
     "    float fall = clamp(1.0 - length(u_sr.xy - v_uv) * 0.8, 0.0, 1.0);\n"
     "    c += acc * vec3(1.0, 0.9, 0.72) * 0.055 * u_sr.z * fall;\n"
     "  }\n"
@@ -2471,7 +2474,7 @@ static void fboEnd(int iw, int ih) {
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g_fbTex);
     glUniform1i(UL(pBlit, "u_t"), 0); glUniform2f(UL(pBlit, "u_px"), 1.0f / g_fbW, 1.0f / g_fbH);
     { float sx, sy, st = 0; V3 sp = cam.pos + SUN * 20000.0; V3 dd = sp - cam.pos; double z = dot(dd, cam.F);
-      if (z > 1.0 && g_quality < 2) { sx = (float)(0.5 + FOC * dot(dd, cam.R) / z / Wd); sy = (float)(0.5 + (FOC * dot(dd, cam.U) / z + 0.5 * Hd * g_shiftY) / Hd); st = 1.0f; }
+      if (z > 1.0 && g_quality < 1) { sx = (float)(0.5 + FOC * dot(dd, cam.R) / z / Wd); sy = (float)(0.5 + (FOC * dot(dd, cam.U) / z + 0.5 * Hd * g_shiftY) / Hd); st = 1.0f; }
       else { sx = sy = 0.5f; }
       if (g_cockpit) st *= 0.6f;
       glUniform3f(UL(pBlit, "u_sr"), sx, sy, st); }
@@ -3551,8 +3554,11 @@ int main(int argc, char* argv[]) {
         if (dt > 0.05) dt = 0.05;
         if (dt > 1e-5) g_fps += (1.0 / dt - g_fps) * 0.05;
         // adaptive quality: drop detail if we cannot hold ~60 fps
-        if (dt > TARGET * 1.18) slow++; else if (slow > 0) slow--;
-        if (slow > 150 && g_quality < 2) { g_quality++; slow = 0; }
+        // (judged on the smoothed frame rate for several seconds, so vsync jitter on a 120/144 Hz panel cannot trigger it)
+        static double lowT = 0, goodT = 0;
+        if (g_fps < 49.0) { lowT += dt; goodT = 0; } else { lowT = fmax(lowT - dt, 0.0); goodT += dt; }
+        if (lowT > 3.0 && g_quality < 2) { g_quality++; lowT = 0; goodT = -25.0; }
+        else if (goodT > 20.0 && g_quality > 0) { g_quality--; goodT = -30.0; }          // try the better quality again after a long smooth spell
         int iw, ih; SDL_GL_GetDrawableSize(win, &iw, &ih);
         gameFrame(dt, iw, ih, SDL_GetKeyboardState(nullptr), (double)now / freq);
         SDL_GL_SwapWindow(win);
